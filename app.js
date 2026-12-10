@@ -188,10 +188,14 @@ function routeIndex(route, sport) {
 const styleList = r => String(r?.style || '').split(',').map(s => s.trim()).filter(Boolean);
 const hasStyle = (r, filter) => !filter.length || styleList(r).some(s => filter.includes(s));
 
-function matchingRoutes(entry, sport, tagsFilter = [], stylesFilter = []) {
+// Toprope zählt nicht für „schwerste“ Werte und ist im Diagramm nur sichtbar, wenn der Filter „Toprope“ gewählt ist
+const EXCLUDE_STYLE = 'Toprope';
+const notToprope = r => !styleList(r).includes(EXCLUDE_STYLE);
+
+function matchingRoutes(entry, sport, tagsFilter = [], stylesFilter = [], excludeToprope = false) {
   const routes = entry.routes || [];
   if (tagsFilter.length && !(entry.tags || []).some(t => tagsFilter.includes(t))) return [];
-  return routes.filter(r => hasStyle(r, stylesFilter));
+  return routes.filter(r => hasStyle(r, stylesFilter) && (!excludeToprope || notToprope(r)));
 }
 
 // Aufklappbare Mehrfachauswahl (Dropdown mit Häkchen), z. B. für Disziplin und Begehungsart.
@@ -209,11 +213,11 @@ function multiPickHTML(key, options, selected, { act, attrs = '', empty = 'Ausw�
 }
 function tagsLabel(sp) { return sp.kind === 'routes' ? 'Disziplin' : 'Tags'; }
 
-function hardestRouteOf(entries, sport, tagsFilter = [], stylesFilter = []) {
+function hardestRouteOf(entries, sport, tagsFilter = [], stylesFilter = [], excludeToprope = false) {
   const sc = activeScale(sport);
   let best = null;
   for (const e of entries) {
-    for (const r of matchingRoutes(e, sport, tagsFilter, stylesFilter)) {
+    for (const r of matchingRoutes(e, sport, tagsFilter, stylesFilter, excludeToprope)) {
       const idx = routeIndex(r, sport);
       if (idx == null) continue;
       if (!best || idx > best.idx) {
@@ -858,18 +862,14 @@ function sportHighlightsHTML(sport, list) {
   if (sport.kind === 'routes') {
     const totalRoutes = list.reduce((a, e) => a + (e.routes || []).length, 0);
     const bestTile = (label, best) => tile(label, best ? best.grade : '–', best ? `${best.route.name || entryTitle(best.entry, sport)} · ${fmtDateShort(toTs(best.entry.date))}` : '');
-    // Schwerste Route = schwerste Rotpunkt-Begehung draußen (Touren ohne Disziplin „Indoor“)
-    // Schwerste Route zählt nur Rotpunkt- und Vorstieg-Begehungen draußen (ohne Disziplin „Indoor“)
-    const HL_STYLES = ['Rotpunkt', 'Vorstieg'];
-    const hasRp = (sport.styles || []).includes('Rotpunkt');
-    const hlStyles = hasRp ? HL_STYLES : [];
+    // Schwerste Route: alle Routen außer Toprope und außer Indoor-Touren
     const outdoor = list.filter(e => !(e.tags || []).includes('Indoor'));
-    tiles.push(bestTile('Schwerste Route', hasRp ? hardestRouteOf(outdoor, sport, [], hlStyles) : hardestRouteOf(list, sport)));
+    tiles.push(bestTile('Schwerste Route', hardestRouteOf(outdoor, sport, [], [], true)));
     tiles.push(tile('Routen', String(totalRoutes), `${list.length} ${list.length === 1 ? 'Tour' : 'Touren'}`));
     // Schwerste Route je Disziplin und beste je Begehungsart (nur mit Daten)
     const tags = [...new Set([...(sport.tags || []), ...list.flatMap(e => e.tags || [])])];
-    // je Disziplin: nur Rotpunkt/Vorstieg; die Draußen-Disziplinen ohne Indoor-Touren, dazu eine eigene Kachel „Indoor“
-    const tagTiles = tags.map(t => [t, hardestRouteOf(hasRp && t !== 'Indoor' ? outdoor : list, sport, [t], hlStyles)]).filter(([, b]) => b).map(([t, b]) => bestTile(t, b));
+    // je Disziplin (auch Indoor): alle Routen außer Toprope
+    const tagTiles = tags.map(t => [t, hardestRouteOf(list, sport, [t], [], true)]).filter(([, b]) => b).map(([t, b]) => bestTile(t, b));
     const styleTiles = (sport.styles || []).map(s => [s, hardestRouteOf(list, sport, [], [s])]).filter(([, b]) => b).map(([s, b]) => bestTile(s, b));
     const group = (title, arr) => arr.length ? `<div class="hl-group">${esc(title)}</div><div class="highlights">${arr.join('')}</div>` : '';
     return `<div class="highlights">${tiles.join('')}</div>
@@ -1180,7 +1180,7 @@ function drawCountChart(sp, entries, el) {
   for (const e of entries) {
     const t = toTs(e.date);
     if (t < from || t > to) continue;
-    const n = matchingRoutes(e, sp, ui.filterTags, ui.filterStyles).length;
+    const n = matchingRoutes(e, sp, ui.filterTags, ui.filterStyles, !ui.filterStyles.length).length;
     if (!n) continue;
     const d = byDay.get(t) || { t, n: 0, entries: [] };
     d.n += n; d.entries.push(e); byDay.set(t, d);
@@ -1252,7 +1252,7 @@ function drawSportChart(sp, entries) {
     for (const e of entries) {
       const t = toTs(e.date);
       if (t < from || t > to) continue;
-      for (const r of matchingRoutes(e, sp, ui.filterTags, ui.filterStyles)) {
+      for (const r of matchingRoutes(e, sp, ui.filterTags, ui.filterStyles, !ui.filterStyles.length)) {
         const idx = routeIndex(r, sp);
         if (idx == null) continue;
         pts.push({ t, idx, grade: routeDisplayGrade(r, sc), name: r.name || entryTitle(e, sp), style: r.style || '', entry: e });
@@ -1706,9 +1706,10 @@ function helpContent() {
         ...(sp?.kind === 'routes' ? ['Der Umschalter über dem Diagramm wechselt zwischen „Schwerste Route“ (schwerste Route je Tag) und „Routen gesamt“ (Anzahl gekletterter Routen über die Zeit).'] : []),
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
       ...(sp?.styles?.includes('Rotpunkt') ? [
-        '<b>Schwerste Route</b> zählt nur Routen draußen (Touren ohne Disziplin „Indoor“) mit Begehungsart Rotpunkt oder Vorstieg. Routen ohne Begehungsart oder mit Onsight, Flash, Toprope oder Projekt zählen dort nicht.',
-        '<b>Schwerste je Disziplin</b> zählt ebenfalls nur Rotpunkt und Vorstieg: Sportklettern, Alpin und Trad nur draußen, die Kachel „Indoor“ zeigt die schwerste Route in der Halle.',
-        '<b>Schwerste je Begehungsart</b> zeigt für jede Begehungsart die schwerste Route – hier zählen draußen und Halle.',
+        '<b>Schwerste Route</b> zählt alle Routen außer Toprope und außer Indoor-Touren.',
+        '<b>Schwerste je Disziplin</b> zählt alle Routen außer Toprope – auch für die Kachel „Indoor“.',
+        '<b>Schwerste je Begehungsart</b> zeigt für jede Begehungsart (auch Toprope) die schwerste Route, draußen und in der Halle.',
+        'Im Diagramm sind Toprope-Routen bei „Alle“ ausgeblendet; sie erscheinen, wenn du bei Begehungsart „Toprope“ wählst.',
       ] : []),
       ] : []),
       'Links neben der Tourenliste ist eine Zeitleiste: den Griff anfassen und ziehen springt schnell durch die Touren, Monat und Datum erscheinen groß in der Mitte. Antippen der Leiste springt direkt an die Stelle.',
