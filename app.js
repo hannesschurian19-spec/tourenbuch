@@ -147,7 +147,6 @@ const ui = {
   rename: null,
   mpOpen: null,     // geöffnete Mehrfachauswahl (Dropdown)
   inline: null,     // { id, part } – Feld, das gerade direkt in der Eintragsansicht bearbeitet wird
-  rangeEnd: null,   // Ende des Diagramm-Zeitraums (null = heute), per Wischen verschiebbar
 };
 
 let form = null;         // aktuelles Eintragsformular
@@ -479,7 +478,7 @@ async function importExcel(file) {
         if (text) fbs.push({ id: uid(), date: toISODate(r[0]) || isoToday(), time: toTime(r[1]), page: String(r[2] ?? ''), text });
       }
     }
-    if (!confirm(`Daten aus „${file.name}“ laden?\n\n${sports.length} Sportarten, ${entries.length} Einträge${fbs.length ? `, ${fbs.length} Feedback` : ''}.\n\nDie aktuellen Daten auf diesem Gerät werden dadurch ersetzt.`)) return;
+    if (!confirm(`Daten aus „${file.name}“ laden?\n\n${sports.length} Sportarten, ${entries.length} Touren${fbs.length ? `, ${fbs.length} Feedback` : ''}.\n\nDie aktuellen Daten auf diesem Gerät werden dadurch ersetzt.`)) return;
     state.sports = sports;
     state.entries = entries;
     saveJSON(LS.sports, state.sports);
@@ -521,8 +520,8 @@ function pageLabel() {
   const { parts: p } = route();
   if (p[0] === 'sport' && p[1]) return `Sportart „${sportById(p[1])?.name || '?'}“`;
   if (p[0] === 'new-sport') return 'Neue Sportart';
-  if (p[0] === 'entry' && p[1] === 'new') return 'Neuer Eintrag';
-  if (p[0] === 'entry' && p[1]) return `Eintrag „${entryTitle(entryById(p[1]) || {}, sportById(entryById(p[1])?.sportId))}“`;
+  if (p[0] === 'entry' && p[1] === 'new') return 'Neue Tour';
+  if (p[0] === 'entry' && p[1]) return `Tour „${entryTitle(entryById(p[1]) || {}, sportById(entryById(p[1])?.sportId))}“`;
   return 'Startseite';
 }
 function viewFeedbackList() {
@@ -542,15 +541,15 @@ function viewFeedbackEdit(id) {
   if (id && !f) return notFound();
   if (!fbForm || fbForm.key !== location.hash) {
     fbForm = { key: location.hash, id, text: f ? fbText(f) : '', page: f?.page || ui.fbFrom?.page || 'Startseite' };
+    fbForm.snap = fbForm.text;
   }
   const when = f ? `${fmtDate(toTs(f.date))}, ${f.time}` : 'jetzt';
-  return `${header(id ? 'Feedback bearbeiten' : 'Neues Feedback', { back: '#/fb', fb: false })}
+  return `${header(id ? 'Feedback bearbeiten' : 'Neues Feedback', { back: '#/fb', fb: false, guard: true })}
   <main class="form">
     <p class="muted fb-meta">Seite: <b>${esc(fbForm.page)}</b> · ${esc(when)}</p>
     <label class="field"><span>Beschreibung</span><textarea data-bind="fb" data-k="text" rows="8" placeholder="Was ist dir aufgefallen, was wünschst du dir?">${esc(fbForm.text)}</textarea></label>
     <div class="actions">
       <button class="btn primary" data-act="saveFb">Speichern</button>
-      <a class="btn" href="#/fb">Abbrechen</a>
       ${id ? '<button class="btn danger-outline" data-act="delFb">Löschen</button>' : ''}
     </div>
   </main>`;
@@ -639,6 +638,7 @@ async function addMedia(entryId, files) {
     } catch { failed++; }
   }
   await galSave(entryId, list);
+  if (form && form.id === entryId) form.mediaAdded = true;
   if (firstImg && !curTitlePhoto(entryId)) setTitlePhoto(entryId, firstImg);
   if (failed) alert(`${failed} Datei(en) konnten nicht gespeichert werden.`);
 }
@@ -745,13 +745,13 @@ function render() {
   afterRender.forEach(fn => fn());
 }
 
-function header(title, { back, right = '', fb = true, rename = '' } = {}) {
+function header(title, { back, right = '', fb = true, rename = '', guard = false } = {}) {
   const h1 = rename && ui.rename === rename
     ? `<input class="rename-in" data-rename-in="${esc(rename)}" value="${esc(title)}" enterkeyhint="done" aria-label="Neuer Name">`
     : `<h1 ${rename ? `data-rename="${esc(rename)}" title="Doppeltippen zum Umbenennen"` : ''}>${esc(title)}</h1>`;
   if (rename && ui.rename === rename) afterRender.push(() => { const i = $('.rename-in'); if (i) { i.focus(); i.select(); } });
   return `<header class="top">
-    ${back ? `<a class="icon-btn" href="${back}" aria-label="Zurück">‹</a>` : ''}
+    ${back ? `<a class="icon-btn" href="${back}" ${guard ? `data-act="leave" data-href="${back}"` : ''} aria-label="Zurück">‹</a>` : ''}
     ${h1}${right}
     <span class="hbtns"><button class="hbtn help-btn" data-act="openHelp" title="Helpcenter" aria-label="Helpcenter zu dieser Seite"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v6.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="16.8" r="1.3" fill="currentColor"/></svg></button>${fb ? '<button class="hbtn fb-btn" data-act="openFb" title="Feedback" aria-label="Feedback geben"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v11H9l-4 4v-4H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>' : ''}${saveBadge()}</span>
   </header>`;
@@ -760,7 +760,7 @@ function header(title, { back, right = '', fb = true, rename = '' } = {}) {
 const thumb = (photo, letter) => `<span class="thumb" ${photo ? `data-photo="${esc(photo)}"` : ''}><span>${esc((letter || '?').toUpperCase())}</span></span>`;
 const swipeWrap = (inner, kind, attrs = '', label = 'Löschen') =>
   `<div class="swipe" data-kind="${kind}" ${attrs}><button class="swipe-del" data-act="swipeDel" tabindex="-1">${label}</button>${inner}</div>`;
-const notFound = () => `${header('Nicht gefunden', { back: '#/' })}<main><p class="empty">Dieser Eintrag existiert nicht mehr.</p></main>`;
+const notFound = () => `${header('Nicht gefunden', { back: '#/' })}<main><p class="empty">Diese Tour existiert nicht mehr.</p></main>`;
 
 // =====================================================================
 // Startseite
@@ -797,7 +797,7 @@ function homeSportsHTML() {
       `<a class="row" href="#/sport/${esc(sp.id)}">
         ${thumb('', sp.name[0])}
         <span class="row-name"><span>${esc(sp.name)}</span>${scLabel ? `<small class="tag">${esc(scLabel)}</small>` : ''}</span>
-        <span class="row-right">${cnt} ${cnt === 1 ? 'Eintrag' : 'Einträge'}</span>
+        <span class="row-right">${cnt} ${cnt === 1 ? 'Tour' : 'Touren'}</span>
         <span class="chev">›</span>
       </a>`,
       'sport',
@@ -816,9 +816,9 @@ function viewHome() {
     <button class="btn primary top-cta" data-act="openAddPicker">Tour hinzufügen</button>
 
     <section>
-      <h2>Letzte Einträge</h2>
-      ${visible.length ? visible.map(e => entryRowHTML(e, true)).join('') : '<p class="empty">Noch keine Einträge.</p>'}
-      ${more > 0 ? `<button class="btn subtle" data-act="toggleRecent">${ui.recentExpanded ? 'Weniger anzeigen' : `Alle ${sorted.length} Einträge anzeigen`}</button>` : ''}
+      <h2>Letzte Touren</h2>
+      ${visible.length ? visible.map(e => entryRowHTML(e, true)).join('') : '<p class="empty">Noch keine Touren.</p>'}
+      ${more > 0 ? `<button class="btn subtle" data-act="toggleRecent">${ui.recentExpanded ? 'Weniger anzeigen' : `Alle ${sorted.length} Touren anzeigen`}</button>` : ''}
     </section>
 
     <section>
@@ -852,22 +852,18 @@ function sportHighlightsHTML(sport, list) {
   const tile = (label, val, sub = '') => `<div class="hl"><span class="hl-label">${esc(label)}</span><b class="hl-val">${esc(val)}</b>${sub ? `<small class="muted">${esc(sub)}</small>` : ''}</div>`;
   const tiles = [];
   if (sport.kind === 'routes') {
-    const sc = activeScale(sport);
     const totalRoutes = list.reduce((a, e) => a + (e.routes || []).length, 0);
-    const bestAll = hardestRouteOf(list, sport);
-    tiles.push(tile('Schwerste Route', bestAll ? bestAll.grade : '–', bestAll ? `${bestAll.route.name || entryTitle(bestAll.entry, sport)} · ${fmtDateISO(bestAll.entry.date)}` : ''));
-    if (sport.id === 'klettern') {
-      const bestOs = hardestRouteOf(list, sport, [], ['Onsight']);
-      const bestRp = hardestRouteOf(list, sport, [], ['Rotpunkt']);
-      const bestTrad = hardestRouteOf(list, sport, ['Trad'], []);
-      const bestAlp = hardestRouteOf(list, sport, ['Alpin'], []);
-      if (bestOs) tiles.push(tile('Bester Onsight', bestOs.grade, `${bestOs.route.name || entryTitle(bestOs.entry, sport)} · ${fmtDateISO(bestOs.entry.date)}`));
-      else if (bestRp) tiles.push(tile('Bester Rotpunkt', bestRp.grade, `${bestRp.route.name || entryTitle(bestRp.entry, sport)} · ${fmtDateISO(bestRp.entry.date)}`));
-      if (bestTrad) tiles.push(tile('Schwerste Trad', bestTrad.grade, `${bestTrad.route.name || entryTitle(bestTrad.entry, sport)} · ${fmtDateISO(bestTrad.entry.date)}`));
-      if (bestAlp) tiles.push(tile('Schwerste Alpin', bestAlp.grade, `${bestAlp.route.name || entryTitle(bestAlp.entry, sport)} · ${fmtDateISO(bestAlp.entry.date)}`));
-    }
-    tiles.push(tile('Routen', String(totalRoutes), `${list.length} ${list.length === 1 ? 'Session' : 'Sessions'}`));
-    return `<div class="highlights">${tiles.join('')}</div>`;
+    const bestTile = (label, best) => tile(label, best ? best.grade : '–', best ? `${best.route.name || entryTitle(best.entry, sport)} · ${fmtDateShort(toTs(best.entry.date))}` : '');
+    tiles.push(bestTile('Schwerste Route', hardestRouteOf(list, sport)));
+    tiles.push(tile('Routen', String(totalRoutes), `${list.length} ${list.length === 1 ? 'Tour' : 'Touren'}`));
+    // Schwerste Route je Disziplin und beste je Begehungsart (nur mit Daten)
+    const tags = [...new Set([...(sport.tags || []), ...list.flatMap(e => e.tags || [])])];
+    const tagTiles = tags.map(t => [t, hardestRouteOf(list, sport, [t], [])]).filter(([, b]) => b).map(([t, b]) => bestTile(t, b));
+    const styleTiles = (sport.styles || []).map(s => [s, hardestRouteOf(list, sport, [], [s])]).filter(([, b]) => b).map(([s, b]) => bestTile(s, b));
+    const group = (title, arr) => arr.length ? `<div class="hl-group">${esc(title)}</div><div class="highlights">${arr.join('')}</div>` : '';
+    return `<div class="highlights">${tiles.join('')}</div>
+      ${group(tags.length ? `Schwerste je ${tagsLabel(sport)}` : '', tagTiles)}
+      ${group('Schwerste je Begehungsart', styleTiles)}`;
   }
 
   // Touren-Sportarten + eigene Sportarten
@@ -912,7 +908,6 @@ function viewSport(sportId) {
     ui.filterTags = [];
     ui.filterStyles = [];
     ui.sportSearch = '';
-    ui.rangeEnd = null;
   }
   const all = entriesOfSport(sportId);
   const q = ui.sportSearch.trim().toLowerCase();
@@ -936,7 +931,7 @@ function viewSport(sportId) {
 
   return `${header(sp.name, { back: '#/', rename: `sport:${sp.id}` })}
   <main>
-    <a class="btn primary top-cta" href="#/entry/new?sport=${esc(sp.id)}">+ Eintrag</a>
+    <a class="btn primary top-cta" href="#/entry/new?sport=${esc(sp.id)}">+ Tour</a>
 
     ${sportHighlightsHTML(sp, all)}
 
@@ -961,16 +956,17 @@ function viewSport(sportId) {
           ${allStyles.map(st => `<button class="chip ${ui.filterStyles.includes(st) ? 'on' : ''}" data-act="filterStyle" data-v="${esc(st)}">${esc(st)}</button>`).join('')}
         </div>` : ''}
 
-      <div class="ranges time" role="group" aria-label="Zeitraum">
-        ${[['3m', '3 Monate'], ['6m', '6 Monate'], ['1y', '1 Jahr'], ['2y', '2 Jahre'], ['all', 'Gesamt']]
-          .map(([k, l]) => `<button class="chip ${ui.range === k ? 'on' : ''}" data-act="range" data-r="${k}">${l}</button>`).join('')}
+      <div class="range-slider">
+        <div class="filter-label">Zeitraum: <b id="rangeLbl">${rangeLabel()}</b></div>
+        <input type="range" min="0" max="${RANGE_STEPS.length - 1}" step="1" value="${Math.max(0, RANGE_STEPS.indexOf(ui.range))}" data-bind="rangeSlide" data-sp="${esc(sp.id)}" aria-label="Zeitraum">
+        <div class="range-ends"><span>Gesamt</span><span>1 Monat</span></div>
       </div>
 
       <div class="chart" id="chart1"></div>
     </section>` : ''}
 
     <section>
-      <h2>Einträge (${filteredList.length})</h2>
+      <h2>Touren (${filteredList.length})</h2>
       ${all.length > 6 ? `<input class="search" type="search" placeholder="Suchen…" data-bind="sportSearch" value="${esc(ui.sportSearch)}">` : ''}
       <div id="entrylist">${entryListHTML(filteredList, all)}</div>
     </section>
@@ -981,44 +977,63 @@ function viewSport(sportId) {
 function entryListHTML(list, all) {
   ui.tlList = list;
   if (list.length >= 8) afterRender.push(setupTimeline);
-  return list.length ? list.map(e => entryRowHTML(e, false)).join('') : `<p class="empty">${all.length ? 'Keine Treffer für diese Auswahl.' : 'Noch keine Einträge.'}</p>`;
+  return list.length ? list.map(e => entryRowHTML(e, false)).join('') : `<p class="empty">${all.length ? 'Keine Treffer für diese Auswahl.' : 'Noch keine Touren.'}</p>`;
 }
 
 // =====================================================================
-// Zeitleiste rechts an der Eintragsliste: gedrückt halten zeigt das Datum,
-// ziehen springt schnell durch die Einträge
+// Zeitleiste links an der Tourenliste (für Linkshänder):
+// Griff anfassen und ziehen springt schnell durch die Touren, das Datum erscheint groß in der Bildschirmmitte.
+// Antippen der Leiste springt direkt an die Stelle; normales Scrollen am Rand bleibt möglich.
 // =====================================================================
-const timelineHTML = () => `<div class="tl" id="tl" aria-hidden="true"><div class="tl-track"></div><div class="tl-years"></div><div class="tl-bubble" hidden></div></div>`;
+const timelineHTML = () => `<div class="tl" id="tl" aria-hidden="true">
+  <div class="tl-track"></div><div class="tl-years"></div><div class="tl-thumb"></div>
+</div><div class="tl-bubble" id="tlBubble" hidden></div>`;
 let tlState = null;
+const MONTHS = ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
+
 function setupTimeline() {
   const tl = $('#tl'), list = ui.tlList || [];
   if (!tl) return;
   tl.classList.toggle('on', list.length >= 8);
-  // Jahresmarken an der Stelle des ersten (neuesten) Eintrags eines Jahres
-  const years = $('.tl-years', tl);
+  // Jahresmarken an der Stelle der ersten (neuesten) Tour eines Jahres
   const n = list.length, seen = new Set(), marks = [];
   list.forEach((e, i) => {
     const y = (e.date || '').slice(0, 4);
     if (y && !seen.has(y)) { seen.add(y); marks.push({ y, f: n > 1 ? i / (n - 1) : 0 }); }
   });
   let last = -1;
-  years.innerHTML = marks.filter(m => { if (m.f - last < 0.06) return false; last = m.f; return true; })
-    .map(m => `<span style="top:${(m.f * 100).toFixed(1)}%">${esc(m.y.slice(2))}</span>`).join('');
-  updateTimelineVisibility();
+  $('.tl-years', tl).innerHTML = marks.filter(m => { if (m.f - last < 0.06) return false; last = m.f; return true; })
+    .map(m => `<span style="top:${(m.f * 100).toFixed(1)}%">${esc(m.y)}</span>`).join('');
+  updateTimeline();
 }
-function updateTimelineVisibility() {
+
+// Leiste neben der sichtbaren Liste platzieren und den Griff an die aktuelle Position setzen
+function updateTimeline() {
   const tl = $('#tl'), list = $('#entrylist');
   if (!tl || !list) return;
   const r = list.getBoundingClientRect();
   const headBottom = $('header.top')?.getBoundingClientRect().bottom || 60;
   const top = Math.max(headBottom + 8, r.top), bottom = Math.min(innerHeight - 16, r.bottom);
-  const show = bottom - top > 120;
+  const show = tl.classList.contains('on') && bottom - top > 140;
   tl.classList.toggle('visible', show);
   list.classList.toggle('with-tl', tl.classList.contains('on'));
-  // Leiste nur neben der Liste, damit sie Diagramm und Filter nicht überdeckt
-  if (show) { tl.style.top = `${top}px`; tl.style.bottom = `${innerHeight - bottom}px`; }
+  if (!show) return;
+  tl.style.top = `${top}px`;
+  tl.style.bottom = `${innerHeight - bottom}px`;
+  if (tlState?.active) return;
+  // Welche Tour steht gerade in der Bildschirmmitte?
+  const rows = $$('#entrylist > .swipe');
+  if (!rows.length) return;
+  const mid = innerHeight / 2;
+  let i = rows.findIndex(row => row.getBoundingClientRect().bottom >= mid);
+  if (i < 0) i = rows.length - 1;
+  setThumb(rows.length > 1 ? i / (rows.length - 1) : 0);
 }
-window.addEventListener('scroll', () => { if (!tlState) updateTimelineVisibility(); }, { passive: true });
+function setThumb(f) {
+  const th = $('#tl .tl-thumb'); if (th) th.style.top = `${(f * 100).toFixed(2)}%`;
+}
+window.addEventListener('scroll', () => { if (!tlState?.active) updateTimeline(); }, { passive: true });
+window.addEventListener('resize', () => updateTimeline());
 
 function timelinePick(y) {
   const tl = $('#tl'), track = $('.tl-track', tl), list = ui.tlList || [];
@@ -1029,62 +1044,97 @@ function timelinePick(y) {
   const i = Math.round(f * (rows.length - 1));
   const e = list[i], row = rows[i];
   if (!e || !row) return;
-  if (tlState.i !== i) {
+  setThumb(rows.length > 1 ? i / (rows.length - 1) : 0);
+  if (tlState && tlState.i !== i) {
     tlState.i = i;
     $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit'));
     row.classList.add('tl-hit');
     const rr = row.getBoundingClientRect();
     window.scrollTo(0, window.scrollY + rr.top - innerHeight / 2 + rr.height / 2);
   }
-  const b = $('.tl-bubble', tl);
-  b.innerHTML = `<b>${fmtDateISO(e.date)}</b><span>${esc(entryTitle(e, sportById(e.sportId)))}</span>`;
-  b.style.top = `${Math.min(r.height - 20, Math.max(20, y - r.top))}px`;
+  const d = e.date ? new Date(toTs(e.date)) : null;
+  const b = $('#tlBubble');
+  b.innerHTML = d ? `<b>${MONTHS[d.getMonth()]} ${d.getFullYear()}</b><span>${fmtDate(d.getTime())} · ${esc(entryTitle(e, sportById(e.sportId)))}</span>` : `<b>${esc(entryTitle(e, sportById(e.sportId)))}</b>`;
+  b.style.top = `${Math.min(innerHeight - 60, Math.max(90, y))}px`;
   b.hidden = false;
 }
+
+// Griff anfassen: sofort aktiv
 document.addEventListener('pointerdown', ev => {
-  const tl = ev.target.closest?.('#tl.on.visible'); if (!tl) return;
+  const th = ev.target.closest?.('#tl.visible .tl-thumb'); if (!th) return;
   ev.preventDefault();
-  tlState = { id: ev.pointerId, y: ev.clientY, active: false, i: -1 };
-  try { tl.setPointerCapture(ev.pointerId); } catch {}
-  // Länger drücken (250 ms) aktiviert die Zeitleiste
-  tlState.timer = setTimeout(() => {
-    if (!tlState) return;
-    tlState.active = true; tl.classList.add('active');
-    timelinePick(tlState.y);
-  }, 250);
+  const tl = $('#tl');
+  tlState = { id: ev.pointerId, active: true, i: -1 };
+  try { th.setPointerCapture(ev.pointerId); } catch {}
+  tl.classList.add('active');
+  timelinePick(ev.clientY);
 });
 document.addEventListener('pointermove', ev => {
-  if (!tlState || ev.pointerId !== tlState.id) return;
-  tlState.y = ev.clientY;
-  if (tlState.active) timelinePick(ev.clientY);
+  if (!tlState?.active || ev.pointerId !== tlState.id) return;
+  timelinePick(ev.clientY);
 });
 const tlEnd = ev => {
   if (!tlState || ev.pointerId !== tlState.id) return;
-  clearTimeout(tlState.timer);
   tlState = null;
-  const tl = $('#tl'); if (!tl) return;
-  tl.classList.remove('active');
-  $('.tl-bubble', tl).hidden = true;
-  setTimeout(() => $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit')), 600);
+  const tl = $('#tl'); if (tl) tl.classList.remove('active');
+  const b = $('#tlBubble'); if (b) b.hidden = true;
+  setTimeout(() => $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit')), 700);
+  updateTimeline();
 };
 document.addEventListener('pointerup', tlEnd);
 document.addEventListener('pointercancel', tlEnd);
+// Antippen der Leiste: direkt an diese Stelle springen
+document.addEventListener('click', ev => {
+  if (!ev.target.closest?.('#tl.visible') || ev.target.closest('.tl-thumb')) return;
+  tlState = { id: -1, active: false, i: -1 };
+  timelinePick(ev.clientY);
+  tlState = null;
+  setTimeout(() => { const b = $('#tlBubble'); if (b) b.hidden = true; $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit')); }, 900);
+});
 
 // =====================================================================
 // Schwierigkeits-Diagramm (SVG)
 // =====================================================================
-const RANGE_MONTHS = { '3m': 3, '6m': 6, '1y': 12, '2y': 24 };
-// Sichtbarer Zeitraum des Diagramms; bei festen Zeiträumen per Wischen verschiebbar (ui.rangeEnd)
+// Schieberegler für den Zeitraum: links „Gesamt“, rechts der letzte Monat (Werte in Monaten)
+const RANGE_STEPS = ['all', 60, 48, 36, 24, 18, 12, 9, 6, 3, 2, 1];
+function rangeLabel(r = ui.range) {
+  if (r === 'all' || !RANGE_STEPS.includes(r)) return 'Gesamt';
+  if (r === 1) return 'letzter Monat';
+  if (r < 12) return `letzte ${r} Monate`;
+  if (r === 12) return 'letztes Jahr';
+  return `letzte ${String(r / 12).replace('.', ',')} Jahre`;
+}
+// Sichtbarer Zeitraum des Diagramms
 function chartWindow(entries, sp) {
-  // Einträge liegen auf 12:00 Uhr – heute also bis Tagesende einbeziehen
+  // Touren liegen auf 12:00 Uhr – heute also bis Tagesende einbeziehen
   const now = Math.max(Date.now(), toTs(isoToday()));
-  const months = RANGE_MONTHS[ui.range];
+  const months = typeof ui.range === 'number' ? ui.range : null;
   const ts = entries.map(e => toTs(e.date));
   const first = Math.min(toTs(sp.created || isoToday()), ...ts, now - 864e5);
-  if (!months) return { from: first, to: now, first, pannable: false };
-  const to = ui.rangeEnd == null ? now : ui.rangeEnd;
-  const d = new Date(to); d.setMonth(d.getMonth() - months);
-  return { from: d.getTime(), to, first, pannable: true };
+  if (!months) return { from: first, to: now };
+  const d = new Date(now); d.setMonth(d.getMonth() - months);
+  return { from: d.getTime(), to: now };
+}
+
+// Hauptgrade für die Y-Achse: UIAA/Norw. nur ganze Zahlen, Franz. „6a/7a“, YDS „5.9/5.10a“, Fb „6A/7A“
+const MAJOR_GRADE = {
+  uiaa: /^\d+$/, nor: /^\d+$/, fr: /^\d+a$/, yds: /^5\.(\d|1\da)$/, fb: /^(\d|\dA)$/, v: /^V(\d*[02468]|B)$/, wi: /^WI\d$/,
+};
+function majorTicks(fam, sc, lo, hi) {
+  const re = MAJOR_GRADE[sc];
+  const seen = new Set(), out = [];
+  fam.ladder.forEach((row, i) => {
+    const lbl = row[sc];
+    if (!lbl || seen.has(lbl)) return;
+    seen.add(lbl);
+    if (!re || re.test(lbl)) out.push({ idx: i, lbl });
+  });
+  // Bereich auf den nächsten Hauptgrad unter- bzw. oberhalb der Daten erweitern
+  const below = [...out].reverse().find(t => t.idx <= lo) || out[0];
+  const above = out.find(t => t.idx >= hi) || out[out.length - 1];
+  let ticks = out.filter(t => t.idx >= below.idx && t.idx <= above.idx);
+  if (ticks.length < 2) ticks = out.filter(t => t.idx >= below.idx).slice(0, 2);
+  return ticks;
 }
 
 function drawSportChart(sp, entries) {
@@ -1095,12 +1145,8 @@ function drawSportChart(sp, entries) {
   if (!fam) { el.innerHTML = ''; return; }
   const scLabel = fam.scales.find(s => s.key === sc)?.label || sc;
   const legend = `<div class="legend"><span><i class="sw s1"></i>Schwerste Route</span><span><i class="sw s2"></i>Weitere Routen</span></div>`;
-  const win = chartWindow(entries, sp);
-  const { from, to } = win;
-  const back = ui.rangeEnd != null && win.pannable
-    ? `<button type="button" class="chip chart-now" data-act="rangeNow">Bis heute</button>` : '';
-  const head = `<div class="chart-head"><div class="chart-title"><h3>Schwierigkeitsverlauf (${esc(scLabel)})</h3>${back}</div>${legend}</div>`;
-  bindChartPan(el, sp, entries, win);
+  const { from, to } = chartWindow(entries, sp);
+  const head = `<div class="chart-head"><h3>Schwierigkeitsverlauf (${esc(scLabel)})</h3>${legend}</div>`;
   const pts = [];
   if (sp.kind === 'routes') {
     for (const e of entries) {
@@ -1129,7 +1175,7 @@ function drawSportChart(sp, entries) {
   }
 
   if (!pts.length) {
-    el.innerHTML = `${head}<div class="chart-empty">Keine bewerteten Einträge in dieser Auswahl</div>`;
+    el.innerHTML = `${head}<div class="chart-empty">Keine bewerteten Touren in dieser Auswahl</div>`;
     return;
   }
 
@@ -1146,27 +1192,19 @@ function drawSportChart(sp, entries) {
     return arr.reduce((a, b) => (b.idx > a.idx ? b : a));
   });
 
-  const minIdx = Math.max(0, Math.min(...pts.map(p => p.idx)) - 2);
-  const maxIdx = Math.min(fam.ladder.length - 1, Math.max(...pts.map(p => p.idx)) + 2);
-  const span = Math.max(2, maxIdx - minIdx);
+  const ticks0 = majorTicks(fam, sc, Math.min(...pts.map(p => p.idx)), Math.max(...pts.map(p => p.idx)));
+  const minIdx = ticks0[0].idx;
+  const maxIdx = ticks0[ticks0.length - 1].idx;
+  const span = Math.max(1, maxIdx - minIdx);
 
   const W = Math.max(280, el.clientWidth), H = 220, m = { l: 54, r: 14, t: 16, b: 26 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
   const x = t => m.l + (to === from ? iw / 2 : (t - from) / (to - from) * iw);
   const y = idx => m.t + ih - ((idx - minIdx) / span) * ih;
 
-  // Saubere Y-Ticks (ohne doppelte Labels)
-  const tickCount = 5;
-  const ticks = [];
-  let lastLbl = '';
-  for (let i = 0; i <= tickCount; i++) {
-    const idx = Math.round(minIdx + (span * i) / tickCount);
-    const lbl = SCALES.labelAt(idx, sc);
-    if (lbl && lbl !== lastLbl && !ticks.some(tk => Math.abs(tk.y - y(idx)) < 16)) {
-      ticks.push({ idx, lbl, y: y(idx) });
-      lastLbl = lbl;
-    }
-  }
+  // Y-Achse nur mit Hauptgraden; bei vielen Graden jeden zweiten weglassen (oberster und unterster bleiben)
+  let ticks = ticks0.map(t => ({ ...t, y: y(t.idx) }));
+  while (ticks.length > 7) ticks = ticks.filter((t, i) => i % 2 === 0 || i === ticks.length - 1);
 
   let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Schwierigkeitsverlauf">`;
   for (const tk of ticks) {
@@ -1216,47 +1254,7 @@ function drawSportChart(sp, entries) {
     tip.style.left = `${Math.min(Math.max(left, 105), r.width - 105)}px`;
   };
   hit.addEventListener('pointerdown', show);
-  // Ziehen zeigt die Tagesdetails nur, wenn der Zeitraum nicht verschiebbar ist („Gesamt“); Maus zeigt sie beim Darüberfahren
-  hit.addEventListener('pointermove', ev => { if (ev.buttons ? !win.pannable : ev.pointerType === 'mouse') show(ev); });
-}
-
-// Seitlich wischen im Diagramm verschiebt den Zeitraum (nur bei 3M/6M/1J/2J)
-function bindChartPan(el, sp, entries, win) {
-  const pan = el._pan || (el._pan = { st: null, raf: 0 });
-  pan.ctx = { sp, entries, win };
-  if (pan.bound) return;
-  pan.bound = true;
-  el.addEventListener('pointerdown', ev => {
-    const svg = ev.target.closest('.plot svg');
-    if (!svg || !pan.ctx.win.pannable) return;
-    const { from, to } = pan.ctx.win;
-    const r = svg.getBoundingClientRect();
-    // Breite der Zeichenfläche in Bildschirm-Pixeln (Rand links 54, rechts 14 von viewBox-Breite)
-    const vbW = svg.viewBox.baseVal.width || r.width;
-    pan.st = { x: ev.clientX, y: ev.clientY, from, to, pxPerMs: (r.width * (vbW - 68) / vbW) / (to - from), active: false, id: ev.pointerId };
-  });
-  el.addEventListener('pointermove', ev => {
-    const s = pan.st; if (!s || ev.pointerId !== s.id) return;
-    const dx = ev.clientX - s.x, dy = ev.clientY - s.y;
-    if (!s.active) {
-      if (Math.abs(dx) < 8 || Math.abs(dx) < Math.abs(dy)) return;
-      s.active = true;
-      try { el.setPointerCapture(ev.pointerId); } catch {}
-    }
-    const now = Math.max(Date.now(), toTs(isoToday())), span = s.to - s.from;
-    const minEnd = Math.min(now, pan.ctx.win.first + span);
-    let end = s.to - dx / s.pxPerMs;
-    end = Math.max(minEnd, Math.min(now, end));
-    ui.rangeEnd = now - end < 864e5 ? null : end;
-    if (!pan.raf) pan.raf = requestAnimationFrame(() => { pan.raf = 0; drawSportChart(pan.ctx.sp, pan.ctx.entries); });
-  });
-  const end = ev => {
-    const s = pan.st; if (!s || ev.pointerId !== s.id) return;
-    pan.st = null;
-    if (s.active) { try { el.releasePointerCapture(ev.pointerId); } catch {} }
-  };
-  el.addEventListener('pointerup', end);
-  el.addEventListener('pointercancel', end);
+  hit.addEventListener('pointermove', ev => { if (ev.buttons || ev.pointerType === 'mouse') show(ev); });
 }
 
 document.addEventListener('pointerdown', e => {
@@ -1277,75 +1275,79 @@ function viewEntryDetail(entryId) {
   const d = e.data || {};
   const title = entryTitle(e, sp);
 
-  // Direkt-Bearbeiten: ein Teil (Datum, Disziplin, ein Feld oder die Routen) ist gerade offen
+  // Direkt-Bearbeiten: Doppeltipp auf eine Box macht die ganze Box bearbeitbar ('info' oder 'routes')
   const editing = ui.inline && ui.inline.id === e.id ? ui.inline.part : null;
   if (editing && (!form || form.id !== e.id || form.key !== 'inline')) form = { ...initForm(e), key: 'inline' };
-  if (editing) afterRender.push(() => { const i = $('.inline-edit input:not([type=file]), .inline-edit textarea, .inline-edit select'); if (i && editing !== 'routes') i.focus(); });
-  const doneBtn = '<button type="button" class="btn small primary inline-done" data-act="inlineDone">✓ Fertig</button>';
-  const kv = (part, label, valueHTML, full = false) => editing === part ? '' :
-    `<div class="kv editable ${full ? 'full' : ''}" data-edit="${esc(part)}" data-eid="${esc(e.id)}"><span class="kv-l">${esc(label)}</span><span class="kv-v">${valueHTML}</span></div>`;
-  const editBlock = inner => `<div class="kv full inline-edit">${inner}<div class="inline-bar">${doneBtn}</div></div>`;
+  const doneBtn = '<div class="inline-bar"><button type="button" class="btn small primary" data-act="inlineDone">✓ Fertig</button></div>';
   const dash = '<span class="kv-empty">–</span>';
-  const showTags = sp.kind === 'routes' || (sp.tags || []).length > 0;
+  const kv = (label, valueHTML, full = false) =>
+    `<div class="kv ${full ? 'full' : ''}"><span class="kv-l">${esc(label)}</span><span class="kv-v">${valueHTML}</span></div>`;
 
-  const infoItems = [
-    editing === 'date'
-      ? editBlock(`<label class="field"><span>Datum</span><input type="date" data-bind="formDate" value="${esc(form.date)}"></label>`)
-      : kv('date', 'Datum', fmtDateISO(e.date)),
-    ...(showTags ? [editing === 'tags'
-      ? editBlock(tagPickerHTML(sp))
-      : kv('tags', tagsLabel(sp), (e.tags || []).length ? e.tags.map(t => `<span class="tag">${esc(t)}</span>`).join(' ') : dash, true)] : []),
-    ...(sp.fields || []).map(f => {
-      if (editing === 'f:' + f.key) return editBlock(fieldInputHTML(f, form.data, sp));
-      let v = d[f.key];
-      if (v == null || v === '') return kv('f:' + f.key, f.label, dash, f.type === 'textarea');
-      if (f.type === 'number') v = `${fmtNum(v)}${f.unit ? ' ' + f.unit : ''}`;
-      if (f.type === 'grade') v = SCALES.convert(v, d[`${f.key}_scale`] || sc, sc);
-      return kv('f:' + f.key, f.label, esc(v), f.type === 'textarea');
-    }),
-  ];
+  const infoBox = editing === 'info'
+    ? `<div class="card-flat inline-edit">${infoFieldsHTML(sp)}${doneBtn}</div>`
+    : `<div class="card-flat editable" data-edit="info" data-eid="${esc(e.id)}"><div class="kv-grid">${[
+        kv('Datum', fmtDateISO(e.date)),
+        ...(showTagsFor(sp) ? [kv(tagsLabel(sp), (e.tags || []).length ? e.tags.map(t => `<span class="tag">${esc(t)}</span>`).join(' ') : dash, true)] : []),
+        ...(sp.fields || []).map(f => {
+          let v = d[f.key];
+          if (v == null || v === '') return kv(fieldLabel(f), dash, f.type === 'textarea');
+          if (f.type === 'number') v = fmtNum(v);
+          if (f.type === 'grade') v = SCALES.convert(v, d[`${f.key}_scale`] || sc, sc);
+          return kv(fieldLabel(f), esc(v), f.type === 'textarea');
+        }),
+      ].join('')}</div></div>`;
 
-  const routesHTML = editing === 'routes'
-    ? `<div class="inline-edit routes-edit">
-        <div class="routes-head"><span>Grad</span><span>Name</span><span>Art</span></div>
-        <div id="routeslist">${form.routes.map((r, i) => routeRowEditHTML(r, i, sp)).join('') || '<p class="empty">Noch keine Route.</p>'}</div>
-        <button type="button" class="btn add" data-act="addRoute">+ Route</button>
-        <div class="inline-bar">${doneBtn}</div>
-      </div>`
+  const routesBox = sp.kind !== 'routes' ? '' : editing === 'routes'
+    ? `<div class="card-flat inline-edit">${routesEditorHTML(sp)}${doneBtn}</div>`
     : `<div class="routes-view-list editable" data-edit="routes" data-eid="${esc(e.id)}">
-        ${(e.routes || []).length ? e.routes.map(r => {
-          const gr = routeDisplayGrade(r, sc);
-          return `<div class="route-view">
-            <span class="rv-grade">${esc(gr || '–')}</span>
+        ${(e.routes || []).length ? e.routes.map(r => `<div class="route-view">
+            <span class="rv-grade">${esc(routeDisplayGrade(r, sc) || '–')}</span>
             <span class="rv-name">${esc(r.name || 'Ohne Namen')}</span>
             <span class="rv-styles">${styleList(r).map(s => `<span class="tag">${esc(s)}</span>`).join('')}</span>
-          </div>`;
-        }).join('') : '<p class="empty">Keine Routen eingetragen.</p>'}
+          </div>`).join('') : '<p class="empty">Keine Routen eingetragen.</p>'}
       </div>`;
 
   return `${header(title, { back: `#/sport/${esc(sp.id)}` })}
   <main>
     ${e.photo ? `<div class="photo-lg tappable" data-photo="${esc(e.photo)}" data-act="openTitle" data-eid="${esc(e.id)}" aria-label="Galerie öffnen"></div>` : ''}
     <span class="pill">${esc(sp.name)}</span>
-
-    <div class="card-flat">
-      <div class="kv-grid">${infoItems.join('')}</div>
-    </div>
-
+    ${infoBox}
     ${sp.kind === 'routes' ? `<section>
       <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${(editing === 'routes' ? form.routes : e.routes || []).length})</h2>
-      ${routesHTML}
+      ${routesBox}
     </section>` : ''}
-
     ${galSection(e.id)}
-
     <div class="actions">
-      <button type="button" class="btn danger-outline" data-act="delEntry" data-id="${esc(e.id)}">Eintrag löschen</button>
+      <button type="button" class="btn danger-outline" data-act="delEntry" data-id="${esc(e.id)}">Tour löschen</button>
     </div>
   </main>`;
 }
 
-// Direkt bearbeiteten Teil in den Eintrag übernehmen
+const showTagsFor = sp => sp.kind === 'routes' || (sp.tags || []).length > 0;
+const fieldLabel = f => f.unit ? `${f.label} (${f.unit})` : f.label;
+
+// Felder der Info-Box (Datum, Disziplin, sportartspezifische Felder) – für „Neue Tour“ und Direkt-Bearbeiten
+function infoFieldsHTML(sp) {
+  return `<label class="field"><span>Datum</span>
+      <input type="date" data-bind="formDate" value="${esc(form.date)}">
+    </label>
+    ${showTagsFor(sp) ? tagPickerHTML(sp) : ''}
+    ${(sp.fields || []).map(f => fieldInputHTML(f, form.data, sp)).join('')}`;
+}
+
+// Routen-Editor: zuerst die Skala wählen, sie gilt für alle Routen dieser Tour
+function routesEditorHTML(sp) {
+  const fam = sp.scaleFamily ? SCALES.FAMILIES[sp.scaleFamily] : null;
+  return `${fam && fam.scales.length > 1 ? `<div class="field"><span>Skala der Routen</span>
+      <div class="seg-switch" role="group" aria-label="Skala der Routen">
+        ${fam.scales.map(s => `<button type="button" class="${form.scale === s.key ? 'on' : ''}" data-act="setFormScale" data-sc="${esc(s.key)}">${esc(s.short)}</button>`).join('')}
+      </div></div>` : ''}
+    <div class="routes-head"><span>Grad</span><span>Name</span><span>Art</span></div>
+    <div id="routeslist">${form.routes.map((r, i) => routeRowEditHTML(r, i, sp)).join('') || '<p class="empty">Noch keine Route.</p>'}</div>
+    <button type="button" class="btn add" data-act="addRoute">+ Route</button>`;
+}
+
+// Direkt bearbeitete Box in die Tour übernehmen
 function cleanRoutes(routes, sp) {
   return (routes || []).filter(r => r.grade || (r.name || '').trim() || r.style).map(r => ({
     grade: r.grade || '',
@@ -1361,13 +1363,13 @@ function commitInline(rerender = true) {
   if (e && form && form.key === 'inline' && form.id === e.id) {
     const sp = sportById(e.sportId);
     const before = JSON.stringify([e.date, e.tags, e.data, e.routes]);
-    if (part === 'date') e.date = form.date || e.date;
-    else if (part === 'tags') e.tags = [...form.tags];
-    else if (part === 'routes') e.routes = cleanRoutes(form.routes, sp);
-    else if (part?.startsWith('f:')) {
-      const k = part.slice(2);
-      e.data = { ...(e.data || {}), [k]: form.data[k] };
-      if (`${k}_scale` in form.data) e.data[`${k}_scale`] = form.data[`${k}_scale`];
+    if (part === 'info') {
+      e.date = form.date || e.date;
+      e.tags = [...form.tags];
+      e.data = structuredClone(form.data);
+    } else if (part === 'routes') {
+      e.routes = cleanRoutes(form.routes, sp);
+      if (sp && form.scale) { sp.entryScale = form.scale; saveJSON(LS.sports, state.sports); }
     }
     if (JSON.stringify([e.date, e.tags, e.data, e.routes]) !== before) { saveEntries(); toast('Gespeichert'); }
   }
@@ -1376,38 +1378,45 @@ function commitInline(rerender = true) {
 }
 function cancelInline() { ui.inline = null; ui.mpOpen = null; form = null; render(); }
 
+const formState = f => JSON.stringify([f.date, f.tags, f.data, f.routes, f.scale]);
 function initForm(existing, sportId) {
   const sp = sportById(existing ? existing.sportId : sportId) || state.sports[0];
-  const sc = activeScale(sp);
+  const fam = sp.scaleFamily ? SCALES.FAMILIES[sp.scaleFamily] : null;
+  const valid = s => s && fam?.scales.some(x => x.key === s);
+  const preferred = [sp.entryScale, activeScale(sp)].find(valid) || fam?.defaultScale || '';
+  let f;
   if (existing) {
-    return {
-      key: location.hash,
-      isNew: false,
-      id: existing.id,
-      sportId: sp.id,
+    const routes = structuredClone(existing.routes || []);
+    f = {
+      key: location.hash, isNew: false, id: existing.id, sportId: sp.id,
       date: existing.date || isoToday(),
       tags: [...(existing.tags || [])],
       data: structuredClone(existing.data || {}),
-      routes: structuredClone(existing.routes || []),
+      routes,
+      scale: [routes.find(r => r.scale)?.scale, preferred].find(valid) || preferred,
       photo: existing.photo || '',
     };
+    // Alle Routen dieser Tour in der gewählten Skala bearbeiten
+    for (const r of f.routes) {
+      if (r.grade && r.scale && r.scale !== f.scale) r.grade = SCALES.convert(r.grade, r.scale, f.scale);
+      r.scale = f.scale;
+    }
+  } else {
+    f = {
+      key: location.hash, isNew: true, id: uid(), sportId: sp.id,
+      date: isoToday(), tags: [], data: {},
+      routes: sp.kind === 'routes' ? [{ grade: '', scale: preferred, name: '', style: '' }] : [],
+      scale: preferred,
+      photo: '',
+    };
   }
-  const routes = sp.kind === 'routes' ? [{ grade: '', scale: sc, name: '', style: '' }] : [];
-  return {
-    key: location.hash,
-    isNew: true,
-    id: uid(),
-    sportId: sp.id,
-    date: isoToday(),
-    tags: [],
-    data: {},
-    routes,
-    photo: '',
-  };
+  f.snap = formState(f);
+  return f;
 }
+const formDirty = () => !!form && (formState(form) !== form.snap || !!form.mediaAdded);
 
 function gradeSelectHTML(route, idx, sp) {
-  const sc = route.scale || activeScale(sp);
+  const sc = form?.scale || route.scale || activeScale(sp);
   const opts = SCALES.gradeOptions(sc);
   const curVal = route.grade || '';
   const hasCur = curVal && opts.includes(curVal);
@@ -1418,24 +1427,23 @@ function gradeSelectHTML(route, idx, sp) {
   </select>`;
 }
 
+// Eine Begehungsart pro Route
 function routeRowEditHTML(r, idx, sp) {
   const styles = sp.styles || [];
-  const sel = styleList(r);
-  const key = `style:${idx}`;
-  const open = ui.mpOpen === key;
-  const opts = [...new Set([...styles, ...sel])];
-  const row = `<div class="route-row ${open ? 'open' : ''}" data-i="${idx}">
+  const cur = r.style || '';
+  const row = `<div class="route-row" data-i="${idx}">
     ${gradeSelectHTML(r, idx, sp)}
     <input class="r-name" data-bind="rName" data-i="${idx}" value="${esc(r.name || '')}" placeholder="Routenname">
-    <button type="button" class="r-style mpick-btn ${sel.length ? '' : 'is-empty'}" data-act="mpToggle" data-mp="${key}" aria-expanded="${open}" aria-label="Begehungsart"><span>${esc(sel.length ? sel.join(', ') : 'Art')}</span></button>
-    ${open ? `<div class="r-style-list" role="group" aria-label="Begehungsart wählen">
-      ${opts.map(st => `<button type="button" class="chip ${sel.includes(st) ? 'on' : ''}" data-act="toggleStyle" data-i="${idx}" data-v="${esc(st)}">${esc(st)}</button>`).join('')}
-    </div>` : ''}
+    <select class="r-style" data-bind="rStyle" data-i="${idx}" aria-label="Begehungsart">
+      <option value="">Art</option>
+      ${cur && !styles.includes(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}</option>` : ''}
+      ${styles.map(st => `<option value="${esc(st)}" ${st === cur ? 'selected' : ''}>${esc(st)}</option>`).join('')}
+    </select>
   </div>`;
   return swipeWrap(row, 'route', `data-i="${idx}"`);
 }
 
-// Gemeinsamer Block für Disziplin-/Tag-Auswahl (Neuer Eintrag und Direkt-Bearbeiten)
+// Gemeinsamer Block für Disziplin-/Tag-Auswahl
 function tagPickerHTML(sp) {
   return `<div class="field tag-section"><span>${tagsLabel(sp)}</span>
     ${multiPickHTML('tags', sp.tags || [], form.tags, { act: 'toggleTag' })}
@@ -1444,17 +1452,19 @@ function tagPickerHTML(sp) {
 
 function fieldInputHTML(f, d, sp) {
   const val = d[f.key];
+  const ph = f.placeholder ? ` placeholder="${esc(f.placeholder)}"` : '';
+  const label = `<span>${esc(fieldLabel(f))}</span>`;
   if (f.type === 'textarea') {
-    return `<label class="field"><span>${esc(f.label)}</span>
-      <textarea rows="3" data-bind="fVal" data-k="${esc(f.key)}" placeholder="${esc(f.placeholder || '')}">${esc(val ?? '')}</textarea></label>`;
+    return `<label class="field">${label}
+      <textarea rows="3" data-bind="fVal" data-k="${esc(f.key)}"${ph}>${esc(val ?? '')}</textarea></label>`;
   }
   if (f.type === 'number') {
-    return `<label class="field"><span>${esc(f.label)}</span>
-      <div class="num-unit"><input inputmode="decimal" autocomplete="off" data-bind="fNum" data-k="${esc(f.key)}" value="${esc(val != null ? fmtNum(val) : '')}" placeholder="${esc(f.placeholder || '')}">${f.unit ? `<span class="unit">${esc(f.unit)}</span>` : ''}</div></label>`;
+    return `<label class="field">${label}
+      <input inputmode="decimal" autocomplete="off" data-bind="fNum" data-k="${esc(f.key)}" value="${esc(val != null ? fmtNum(val) : '')}"${ph}></label>`;
   }
   if (f.type === 'chips') {
     const opts = Array.isArray(f.options) ? f.options : String(f.options ?? '').split(',').map(x => x.trim()).filter(Boolean);
-    return `<div class="field"><span>${esc(f.label)}</span>
+    return `<div class="field">${label}
       <div class="ranges" style="margin-bottom:0;">
         ${opts.map(o => `<button type="button" class="chip ${String(val ?? '') === o ? 'on' : ''}" data-act="setChipField" data-k="${esc(f.key)}" data-v="${esc(o)}">${esc(o)}</button>`).join('')}
       </div></div>`;
@@ -1462,14 +1472,14 @@ function fieldInputHTML(f, d, sp) {
   if (f.type === 'grade') {
     const sc = d[`${f.key}_scale`] || activeScale(sp);
     const opts = SCALES.gradeOptions(sc);
-    return `<label class="field"><span>${esc(f.label)}</span>
+    return `<label class="field">${label}
       <select data-bind="fGrade" data-k="${esc(f.key)}" data-sc="${esc(sc)}">
         <option value="">–</option>
         ${opts.map(g => `<option value="${esc(g)}" ${g === val ? 'selected' : ''}>${esc(g)}</option>`).join('')}
       </select></label>`;
   }
-  return `<label class="field"><span>${esc(f.label)}</span>
-    <input type="text" data-bind="fVal" data-k="${esc(f.key)}" value="${esc(val ?? '')}" placeholder="${esc(f.placeholder || '')}"></label>`;
+  return `<label class="field">${label}
+    <input type="text" data-bind="fVal" data-k="${esc(f.key)}" value="${esc(val ?? '')}"${ph}></label>`;
 }
 
 function viewEntryForm(entryId, sportIdParam) {
@@ -1478,41 +1488,19 @@ function viewEntryForm(entryId, sportIdParam) {
   if (!form || form.key !== location.hash) form = initForm(existing, sportIdParam);
   const sp = sportById(form.sportId);
   if (!sp) return notFound();
-
-  const sc = activeScale(sp);
-  const fam = sp.scaleFamily ? SCALES.FAMILIES[sp.scaleFamily] : null;
-  const scShort = fam?.scales.find(s => s.key === sc)?.short || '';
-  const showTagEditor = sp.kind === 'routes' || (sp.tags || []).length > 0;
   const backHref = existing ? `#/entry/${esc(existing.id)}` : `#/sport/${esc(sp.id)}`;
 
-  return `${header(existing ? `${sp.name} bearbeiten` : sp.name, { back: backHref })}
+  return `${header(existing ? `${sp.name} bearbeiten` : sp.name, { back: backHref, guard: true })}
   <main>
     <p class="pill">${existing ? 'Bearbeiten' : 'Neue Tour'}</p>
-
-    <div class="card-flat">
-      <label class="field"><span>Datum</span>
-        <input type="date" data-bind="formDate" value="${esc(form.date)}">
-      </label>
-
-      ${showTagEditor ? tagPickerHTML(sp) : ''}
-
-      ${(sp.fields || []).map(f => fieldInputHTML(f, form.data, sp)).join('')}
-    </div>
-
+    <div class="card-flat">${infoFieldsHTML(sp)}</div>
     ${sp.kind === 'routes' ? `<section>
-      <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${scShort})</h2>
-      <div class="routes-head"><span>Grad</span><span>Name</span><span>Art</span></div>
-      <div id="routeslist">
-        ${form.routes.map((r, i) => routeRowEditHTML(r, i, sp)).join('') || '<p class="empty">Noch keine Route.</p>'}
-      </div>
-      <button type="button" class="btn add" data-act="addRoute">+ Route</button>
+      <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'}</h2>
+      <div class="card-flat">${routesEditorHTML(sp)}</div>
     </section>` : ''}
-
     ${galSection(form.id)}
-
     <div class="actions">
       <button type="button" class="btn primary" data-act="saveEntry">Speichern</button>
-      <button type="button" class="btn" data-act="cancelEntry">Abbrechen</button>
       ${existing ? `<button type="button" class="btn danger-outline" data-act="delEntry" data-id="${esc(existing.id)}">Löschen</button>` : ''}
     </div>
   </main>`;
@@ -1537,9 +1525,9 @@ function initSportBuilder() {
 }
 
 function viewNewSport() {
-  if (!sportBuilder || sportBuilder.key !== location.hash) sportBuilder = initSportBuilder();
+  if (!sportBuilder || sportBuilder.key !== location.hash) { sportBuilder = initSportBuilder(); sportBuilder.snap = JSON.stringify([sportBuilder.name, sportBuilder.fields, sportBuilder.withDifficulty]); }
   const b = sportBuilder;
-  return `${header('Neue Sportart', { back: '#/' })}
+  return `${header('Neue Sportart', { back: '#/', guard: true })}
   <main>
     <div class="card-flat">
       <label class="field"><span>Name der Sportart</span>
@@ -1583,7 +1571,6 @@ function viewNewSport() {
 
     <div class="actions">
       <button type="button" class="btn primary" data-act="sbSave">Sportart anlegen</button>
-      <a class="btn" href="#/">Abbrechen</a>
     </div>
   </main>`;
 }
@@ -1610,23 +1597,23 @@ function helpContent() {
     const sp = sportById(p[1]);
     return [`Du befindest dich auf der Sportart-Seite <b>${esc(sp?.name || '')}</b>.`, li([
       'Doppeltipp auf den Namen oben benennt die Sportart um.',
-      '„+ Eintrag“ erfasst direkt eine neue Tour für diese Sportart.',
+      '„+ Tour“ erfasst direkt eine neue Tour für diese Sportart.',
       ...(sportHasChart(sp) ? [
-        'Die Schwierigkeitsskala stellst du direkt auf der Karte um – alle Einträge im Graph und in der Liste rechnen sich sofort um.',
-        'Über die Chips filterst du nach Disziplin, Begehungsart und Zeitraum.',
-        'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet den Eintrag.',
-        'Bei 3 Monaten bis 2 Jahren verschiebst du den Zeitraum, indem du im Diagramm seitlich wischst. „Bis heute“ springt zurück.',
+        'Die Schwierigkeitsskala stellst du direkt auf der Karte um – alle Touren im Diagramm, in den Kacheln und in der Liste werden umgerechnet angezeigt, egal in welcher Skala sie eingetragen wurden.',
+        'Über die Chips filterst du nach Disziplin und Begehungsart. Mit dem Schieberegler „Zeitraum“ wählst du zwischen dem letzten Monat (rechts) und allen Touren (ganz links).',
+        'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
       ] : []),
-      'Rechts neben der Liste ist eine Zeitleiste: gedrückt halten zeigt das Datum, nach oben oder unten ziehen springt schnell durch die Einträge.',
-      'Nach links wischen über einen Eintrag → „Löschen“.',
+      'Links neben der Tourenliste ist eine Zeitleiste: den Griff anfassen und ziehen springt schnell durch die Touren, Monat und Datum erscheinen groß in der Mitte. Antippen der Leiste springt direkt an die Stelle.',
+      'Nach links wischen über eine Tour → „Löschen“.',
     ])];
   }
   if (p[0] === 'entry') {
-    return ['Du befindest dich auf der <b>Eintrags-Seite</b>.', li([
-      'Alle Felder sind optional (keine Muss-Felder).',
-      'Beim Klettern und Bouldern wählst du die Disziplin im Auswahlfeld – mehrere gleichzeitig sind möglich. Darunter tickst du beliebig viele Routen schnell untereinander.',
-      'Unter „Art“ kannst du pro Route mehrere Begehungsarten antippen, z. B. Vorstieg und Rotpunkt.',
-      'In einem gespeicherten Eintrag bearbeitest du ein Feld direkt per Doppeltipp darauf. „✓ Fertig“ oder Tippen daneben speichert, Esc bricht ab.',
+    return ['Du befindest dich auf der <b>Tour-Seite</b>.', li([
+      'Alle Felder sind freiwillig – nichts muss ausgefüllt werden.',
+      'Beim Klettern und Bouldern wählst du die Disziplin im Auswahlfeld – mehrere gleichzeitig sind möglich. Bei den Routen wählst du zuerst die Skala; sie gilt für alle Routen dieser Tour. Darunter tickst du beliebig viele Routen schnell untereinander.',
+      'Unter „Art“ wählst du pro Route eine Begehungsart.',
+      'In einer gespeicherten Tour bearbeitest du eine ganze Box per Doppeltipp darauf. „✓ Fertig“ oder Tippen daneben speichert.',
+      'Zurück geht es mit ‹ oben links. Bei ungespeicherten Werten kommt vorher ein kurzer Hinweis.',
       'Unter „Fotos & Videos“ kannst du Bilder oder Videos hinzufügen. Ein Foto antippen und „★ Als Hauptbild“ wählen setzt das Bild für die Listen.',
     ])];
   }
@@ -1643,8 +1630,8 @@ function helpContent() {
     ])];
   }
   return ['Du befindest dich auf der <b>Startseite</b>.', li([
-    '<b>Tour hinzufügen</b> oben legt sofort einen neuen Eintrag für eine beliebige Sportart an.',
-    '<b>Letzte Einträge</b> zeigt die neuesten Touren und lässt sich aufklappen.',
+    '<b>Tour hinzufügen</b> oben legt sofort eine neue Tour für eine beliebige Sportart an.',
+    '<b>Letzte Touren</b> zeigt die neuesten Touren und lässt sich aufklappen.',
     '<b>Sportarten</b> öffnet die Übersicht der jeweiligen Sportart. Mit „+ Sportart“ legst du eigene Sportarten an.',
     'Nach links wischen über eine Tour oder Sportart → „Löschen“.',
     'Alle Eingaben speichern lokal automatisch. Über den Sync-Knopf oben rechts exportierst du deine mehrblättrige <code>Tourenbericht.xlsx</code> („Sichern“) oder lädst sie wieder („Laden“).',
@@ -1699,8 +1686,6 @@ const ACTIONS = {
     else ui.filterStyles = [...ui.filterStyles, v];
     render();
   },
-  range(el) { ui.range = el.dataset.r; ui.rangeEnd = null; render(); },
-  rangeNow() { ui.rangeEnd = null; render(); },
   openEntry(el) { if (el.dataset.id) go(`#/entry/${el.dataset.id}`); },
 
   // Eintragsformular
@@ -1715,14 +1700,26 @@ const ACTIONS = {
     form.tags = on.sort((a, b) => (order.indexOf(a) + 1 || 999) - (order.indexOf(b) + 1 || 999));
     render();
   },
-  toggleStyle(el) {
-    const r = form?.routes[+el.dataset.i]; if (!r) return;
-    const v = el.dataset.v;
-    const cur = styleList(r);
-    const next = cur.includes(v) ? cur.filter(x => x !== v) : [...cur, v];
-    const order = sportById(form.sportId)?.styles || [];
-    r.style = next.sort((a, b) => (order.indexOf(a) + 1 || 999) - (order.indexOf(b) + 1 || 999)).join(', ');
+  setFormScale(el) {
+    if (!form) return;
+    const sc = el.dataset.sc;
+    // Bereits eingetragene Grade in die neue Skala umrechnen
+    for (const r of form.routes) {
+      if (r.grade) r.grade = SCALES.convert(r.grade, r.scale || form.scale, sc);
+      r.scale = sc;
+    }
+    form.scale = sc;
     render();
+  },
+  // Zurück aus einem Formular: bei ungespeicherten Werten kurz warnen
+  leave(el) {
+    const dirty = formDirty()
+      || (sportBuilder && JSON.stringify([sportBuilder.name, sportBuilder.fields, sportBuilder.withDifficulty]) !== sportBuilder.snap)
+      || (fbForm && (fbForm.text || '') !== fbForm.snap);
+    if (dirty && !confirm('Nicht gespeicherte Werte gehen verloren.')) return;
+    if (form?.isNew) discardGallery(form.id);
+    form = null; sportBuilder = null; fbForm = null;
+    go(el.dataset.href);
   },
   setChipField(el) {
     if (!form) return;
@@ -1735,7 +1732,7 @@ const ACTIONS = {
     const sp = sportById(form.sportId);
     const sc = activeScale(sp);
     const prev = form.routes[form.routes.length - 1];
-    form.routes.push({ grade: prev?.grade || '', scale: prev?.scale || sc, name: '', style: '' });
+    form.routes.push({ grade: prev?.grade || '', scale: form.scale || sc, name: '', style: '' });
     render();
     const names = $$('#routeslist .r-name');
     if (names.length) names[names.length - 1].focus();
@@ -1745,6 +1742,7 @@ const ACTIONS = {
     const sp = sportById(form.sportId); if (!sp) return;
     // Leere Routen ohne Grad, Name und Stil herausfiltern
     const routes = cleanRoutes(form.routes, sp);
+    if (form.scale && sp.entryScale !== form.scale) { sp.entryScale = form.scale; saveJSON(LS.sports, state.sports); }
     const existing = !form.isNew ? entryById(form.id) : null;
     if (existing) {
       existing.date = form.date || isoToday();
@@ -1770,23 +1768,16 @@ const ACTIONS = {
     toast('Tour gespeichert');
     go(`#/entry/${savedId}`);
   },
-  cancelEntry() {
-    if (!form) return;
-    const spId = form.sportId, existingId = form.isNew ? null : form.id;
-    if (form.isNew) discardGallery(form.id);
-    form = null;
-    go(existingId ? `#/entry/${existingId}` : `#/sport/${spId}`);
-  },
   delEntry(el) {
     const e = entryById(el.dataset.id);
-    if (!e || !confirm('Diesen Eintrag wirklich löschen?')) return;
+    if (!e || !confirm('Diese Tour wirklich löschen?')) return;
     discardGallery(e.id);
     if (e.photo) forgetMedia(e.photo);
     const spId = e.sportId;
     state.entries = state.entries.filter(x => x.id !== e.id);
     form = null;
     saveEntries();
-    toast('Eintrag gelöscht');
+    toast('Tour gelöscht');
     go(`#/sport/${spId}`);
   },
 
@@ -1847,15 +1838,15 @@ const ACTIONS = {
     else if (kind === 'route' && form) { form.routes.splice(+w.dataset.i, 1); render(); }
     else if (kind === 'entry') {
       const e = entryById(id);
-      if (!e || !confirm('Diesen Eintrag wirklich löschen?')) return;
+      if (!e || !confirm('Diese Tour wirklich löschen?')) return;
       discardGallery(e.id); if (e.photo) forgetMedia(e.photo);
       state.entries = state.entries.filter(x => x.id !== id);
-      saveEntries(); toast('Eintrag gelöscht'); render();
+      saveEntries(); toast('Tour gelöscht'); render();
     }
     else if (kind === 'sport') {
       const sp = sportById(id); if (!sp) return;
       const cnt = state.entries.filter(e => e.sportId === id).length;
-      if (!confirm(`Sportart „${sp.name}“ wirklich löschen?\n\nAlle ${cnt} Einträge dieser Sportart werden ebenfalls gelöscht.`)) return;
+      if (!confirm(`Sportart „${sp.name}“ wirklich löschen?\n\nAlle ${cnt} Touren dieser Sportart werden ebenfalls gelöscht.`)) return;
       state.entries.filter(e => e.sportId === id).forEach(e => { discardGallery(e.id); if (e.photo) forgetMedia(e.photo); });
       state.entries = state.entries.filter(e => e.sportId !== id);
       state.sports = state.sports.filter(s => s.id !== id);
@@ -1911,6 +1902,13 @@ const ACTIONS = {
 
 const BIND = {
   homeSportSearch(el) { ui.homeSportSearch = el.value; $('#sportlist').innerHTML = homeSportsHTML(); },
+  rangeSlide(el) {
+    // Nur Diagramm und Beschriftung neu zeichnen, damit der Regler beim Ziehen nicht ersetzt wird
+    ui.range = RANGE_STEPS[+el.value] ?? 'all';
+    const l = $('#rangeLbl'); if (l) l.textContent = rangeLabel();
+    const sp = sportById(el.dataset.sp);
+    if (sp) drawSportChart(sp, entriesOfSport(sp.id));
+  },
   sportSearch(el) {
     // Seite neu aufbauen, aber Suchfeld mit Tastatur und Cursor erhalten
     ui.sportSearch = el.value;
@@ -1925,6 +1923,7 @@ const BIND = {
   fGrade(el) { if (form) { form.data[el.dataset.k] = el.value; form.data[`${el.dataset.k}_scale`] = el.dataset.sc; } },
   rGrade(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) { r.grade = el.value; r.scale = el.dataset.sc || activeScale(sportById(form.sportId)); } } },
   rName(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) r.name = el.value; } },
+  rStyle(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) r.style = el.value; } },
   sbName(el) { if (sportBuilder) sportBuilder.name = el.value; },
   sbDiff(el) { if (sportBuilder) { sportBuilder.withDifficulty = el.checked; render(); } },
   sbFamily(el) { if (sportBuilder) sportBuilder.scaleFamily = el.value; },
@@ -1985,7 +1984,7 @@ document.addEventListener('click', e => {
   if (lastTap.key === key && now - lastTap.t < 450) {
     lastTap = { key: '', t: 0 };
     if (h.dataset.rename) ui.rename = h.dataset.rename;
-    else { ui.inline = { id: h.dataset.eid, part: h.dataset.edit }; ui.mpOpen = h.dataset.edit === 'tags' ? 'tags' : null; form = null; }
+    else { ui.inline = { id: h.dataset.eid, part: h.dataset.edit }; ui.mpOpen = null; form = null; }
     render();
   } else lastTap = { key, t: now };
 });
@@ -2119,7 +2118,7 @@ function migrate() {
   for (const sp of state.sports) {
     if (sp.scale === 'uk') { sp.scale = SCALES.FAMILIES.rope.defaultScale; sportsChanged = true; }
     for (const f of sp.fields || []) {
-      if (/^z\.\s?B\./i.test(f.placeholder || '')) { delete f.placeholder; sportsChanged = true; }
+      if (/^z\.\s?B\.|^optional$/i.test(f.placeholder || '')) { delete f.placeholder; sportsChanged = true; }
     }
   }
   for (const e of state.entries) {
