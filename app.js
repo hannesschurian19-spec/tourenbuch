@@ -859,14 +859,17 @@ function sportHighlightsHTML(sport, list) {
     const totalRoutes = list.reduce((a, e) => a + (e.routes || []).length, 0);
     const bestTile = (label, best) => tile(label, best ? best.grade : '–', best ? `${best.route.name || entryTitle(best.entry, sport)} · ${fmtDateShort(toTs(best.entry.date))}` : '');
     // Schwerste Route = schwerste Rotpunkt-Begehung draußen (Touren ohne Disziplin „Indoor“)
+    // Schwerste Route zählt nur Rotpunkt- und Vorstieg-Begehungen draußen (ohne Disziplin „Indoor“)
+    const HL_STYLES = ['Rotpunkt', 'Vorstieg'];
     const hasRp = (sport.styles || []).includes('Rotpunkt');
+    const hlStyles = hasRp ? HL_STYLES : [];
     const outdoor = list.filter(e => !(e.tags || []).includes('Indoor'));
-    tiles.push(bestTile('Schwerste Route', hasRp ? hardestRouteOf(outdoor, sport, [], ['Rotpunkt']) : hardestRouteOf(list, sport)));
+    tiles.push(bestTile('Schwerste Route', hasRp ? hardestRouteOf(outdoor, sport, [], hlStyles) : hardestRouteOf(list, sport)));
     tiles.push(tile('Routen', String(totalRoutes), `${list.length} ${list.length === 1 ? 'Tour' : 'Touren'}`));
     // Schwerste Route je Disziplin und beste je Begehungsart (nur mit Daten)
     const tags = [...new Set([...(sport.tags || []), ...list.flatMap(e => e.tags || [])])];
-    // je Disziplin zählt ebenfalls nur Rotpunkt (falls die Sportart Rotpunkt kennt)
-    const tagTiles = tags.map(t => [t, hardestRouteOf(list, sport, [t], hasRp ? ['Rotpunkt'] : [])]).filter(([, b]) => b).map(([t, b]) => bestTile(t, b));
+    // je Disziplin zählen ebenfalls nur Rotpunkt und Vorstieg
+    const tagTiles = tags.map(t => [t, hardestRouteOf(list, sport, [t], hlStyles)]).filter(([, b]) => b).map(([t, b]) => bestTile(t, b));
     const styleTiles = (sport.styles || []).map(s => [s, hardestRouteOf(list, sport, [], [s])]).filter(([, b]) => b).map(([s, b]) => bestTile(s, b));
     const group = (title, arr) => arr.length ? `<div class="hl-group">${esc(title)}</div><div class="highlights">${arr.join('')}</div>` : '';
     return `<div class="highlights">${tiles.join('')}</div>
@@ -1701,7 +1704,7 @@ function helpContent() {
         'Über die Chips filterst du nach einer Disziplin und einer Begehungsart; nochmal antippen zeigt wieder alle. Mit dem Schieberegler „Zeitraum“ wählst du zwischen dem letzten Monat (rechts) und allen Touren (ganz links).',
         ...(sp?.kind === 'routes' ? ['Der Umschalter über dem Diagramm wechselt zwischen „Schwerste Route“ (schwerste Route je Tag) und „Routen gesamt“ (Anzahl gekletterter Routen über die Zeit).'] : []),
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
-      ...(sp?.styles?.includes('Rotpunkt') ? ['Die Kachel „Schwerste Route“ zählt nur Rotpunkt-Begehungen draußen (ohne Indoor). Auch „Schwerste je Disziplin“ zählt nur Rotpunkt. Darunter steht die schwerste Route je Begehungsart.'] : []),
+      ...(sp?.styles?.includes('Rotpunkt') ? ['Die Kachel „Schwerste Route“ zählt nur Rotpunkt- und Vorstieg-Begehungen draußen (ohne Indoor). Auch „Schwerste je Disziplin“ zählt nur Rotpunkt und Vorstieg. Darunter steht die schwerste Route je Begehungsart.'] : []),
       ] : []),
       'Links neben der Tourenliste ist eine Zeitleiste: den Griff anfassen und ziehen springt schnell durch die Touren, Monat und Datum erscheinen groß in der Mitte. Antippen der Leiste springt direkt an die Stelle.',
       'Nach links wischen über eine Tour → „Löschen“.',
