@@ -868,8 +868,8 @@ function sportHighlightsHTML(sport, list) {
     tiles.push(tile('Routen', String(totalRoutes), `${list.length} ${list.length === 1 ? 'Tour' : 'Touren'}`));
     // Schwerste Route je Disziplin und beste je Begehungsart (nur mit Daten)
     const tags = [...new Set([...(sport.tags || []), ...list.flatMap(e => e.tags || [])])];
-    // je Disziplin zählen ebenfalls nur Rotpunkt und Vorstieg
-    const tagTiles = tags.map(t => [t, hardestRouteOf(list, sport, [t], hlStyles)]).filter(([, b]) => b).map(([t, b]) => bestTile(t, b));
+    // je Disziplin genauso: nur draußen (keine Kachel „Indoor“) und nur Rotpunkt/Vorstieg
+    const tagTiles = tags.filter(t => !hasRp || t !== 'Indoor').map(t => [t, hardestRouteOf(hasRp ? outdoor : list, sport, [t], hlStyles)]).filter(([, b]) => b).map(([t, b]) => bestTile(t, b));
     const styleTiles = (sport.styles || []).map(s => [s, hardestRouteOf(list, sport, [], [s])]).filter(([, b]) => b).map(([s, b]) => bestTile(s, b));
     const group = (title, arr) => arr.length ? `<div class="hl-group">${esc(title)}</div><div class="highlights">${arr.join('')}</div>` : '';
     return `<div class="highlights">${tiles.join('')}</div>
@@ -1705,7 +1705,7 @@ function helpContent() {
         'Über die Chips filterst du nach einer Disziplin und einer Begehungsart; nochmal antippen zeigt wieder alle. Mit dem Schieberegler „Zeitraum“ wählst du zwischen dem letzten Monat (rechts) und allen Touren (ganz links).',
         ...(sp?.kind === 'routes' ? ['Der Umschalter über dem Diagramm wechselt zwischen „Schwerste Route“ (schwerste Route je Tag) und „Routen gesamt“ (Anzahl gekletterter Routen über die Zeit).'] : []),
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
-      ...(sp?.styles?.includes('Rotpunkt') ? ['Die Kachel „Schwerste Route“ zählt nur Rotpunkt- und Vorstieg-Begehungen draußen (ohne Indoor). Auch „Schwerste je Disziplin“ zählt nur Rotpunkt und Vorstieg. Darunter steht die schwerste Route je Begehungsart.'] : []),
+      ...(sp?.styles?.includes('Rotpunkt') ? ['Die Kachel „Schwerste Route“ zählt nur Rotpunkt- und Vorstieg-Begehungen draußen (ohne Indoor). Auch „Schwerste je Disziplin“ zählt nur Rotpunkt und Vorstieg draußen. Darunter steht die schwerste Route je Begehungsart.'] : []),
       ] : []),
       'Links neben der Tourenliste ist eine Zeitleiste: den Griff anfassen und ziehen springt schnell durch die Touren, Monat und Datum erscheinen groß in der Mitte. Antippen der Leiste springt direkt an die Stelle.',
       'Nach links wischen über eine Tour → „Löschen“.',
