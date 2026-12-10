@@ -141,6 +141,7 @@ const ui = {
   range: 'all',
   filterTags: [],
   filterStyles: [],
+  chartMode: 'max', // 'max' = schwerste Route, 'count' = Anzahl Routen
   addPicker: false,
   sync: false,
   help: false,
@@ -529,9 +530,9 @@ function viewFeedbackList() {
   return `${header('Feedback', { back: ui.fbFrom?.hash || '#/', fb: false })}
   <main>
     <a class="btn add" href="#/fb/new">+ Feedback</a>
-    <div class="list fb-list">
+    <div class="list fb-list" data-tl="date">
       ${list.map(f => swipeWrap(`<a class="row fb-row" href="#/fb/${f.id}"><span class="row-name fb-text"><span class="fb-line">${esc(fbText(f))}</span>
-        <small class="muted">${fmtDate(toTs(f.date))}, ${esc(f.time)} · ${esc(f.page)}</small></span><span class="chev">›</span></a>`, 'fb', `data-id="${f.id}"`)).join('')
+        <small class="muted">${fmtDate(toTs(f.date))}, ${esc(f.time)} · ${esc(f.page)}</small></span><span class="chev">›</span></a>`, 'fb', `data-id="${esc(f.id)}" data-tl-key="${esc(f.date || '')}" data-tl-title="${esc(f.page || '')}"`)).join('')
         || '<p class="empty">Noch kein Feedback.</p>'}
     </div>
   </main>`;
@@ -743,6 +744,8 @@ function render() {
   loadPhotos(app);
   if (ui.help) afterRender.push(showVersion);
   afterRender.forEach(fn => fn());
+  tlList = null;
+  updateTimeline();
 }
 
 function header(title, { back, right = '', fb = true, rename = '', guard = false } = {}) {
@@ -781,13 +784,14 @@ function entryRowHTML(e, showSportTag = true) {
       <span class="chev">›</span>
     </a>`,
     'entry',
-    `data-id="${esc(e.id)}"`
+    `data-id="${esc(e.id)}" data-tl-key="${esc(e.date || '')}" data-tl-title="${esc(title)}"`
   );
 }
 
 function homeSportsHTML() {
   const q = ui.homeSportSearch.trim().toLowerCase();
-  const list = state.sports.filter(s => s.name.toLowerCase().includes(q));
+  // alphabetisch, damit die Zeitleiste nach Anfangsbuchstabe springen kann
+  const list = state.sports.filter(s => s.name.toLowerCase().includes(q)).sort((a, b) => a.name.localeCompare(b.name, 'de'));
   if (!list.length) return `<p class="empty">${state.sports.length ? 'Keine Sportart gefunden.' : 'Noch keine Sportarten.'}</p>`;
   return list.map(sp => {
     const cnt = state.entries.filter(e => e.sportId === sp.id).length;
@@ -801,7 +805,7 @@ function homeSportsHTML() {
         <span class="chev">›</span>
       </a>`,
       'sport',
-      `data-id="${esc(sp.id)}"`
+      `data-id="${esc(sp.id)}" data-tl-key="${esc(sp.name)}" data-tl-title="${esc(sp.name)}"`
     );
   }).join('');
 }
@@ -817,14 +821,14 @@ function viewHome() {
 
     <section>
       <h2>Letzte Touren</h2>
-      ${visible.length ? visible.map(e => entryRowHTML(e, true)).join('') : '<p class="empty">Noch keine Touren.</p>'}
+      <div id="recentlist" data-tl="date">${visible.length ? visible.map(e => entryRowHTML(e, true)).join('') : '<p class="empty">Noch keine Touren.</p>'}</div>
       ${more > 0 ? `<button class="btn subtle" data-act="toggleRecent">${ui.recentExpanded ? 'Weniger anzeigen' : `Alle ${sorted.length} Touren anzeigen`}</button>` : ''}
     </section>
 
     <section>
       <h2>Sportarten</h2>
       ${state.sports.length > 8 ? `<input class="search" type="search" placeholder="Sportart suchen…" data-bind="homeSportSearch" value="${esc(ui.homeSportSearch)}">` : ''}
-      <div id="sportlist">${homeSportsHTML()}</div>
+      <div id="sportlist" data-tl="alpha">${homeSportsHTML()}</div>
       <a class="btn add" href="#/new-sport">+ Sportart</a>
     </section>
   </main>`;
@@ -962,69 +966,85 @@ function viewSport(sportId) {
         <div class="range-ends"><span>Gesamt</span><span>1 Monat</span></div>
       </div>
 
+      ${sp.kind === 'routes' ? `
+        <div class="seg-switch chart-switch" role="group" aria-label="Diagramm">
+          <button class="${ui.chartMode !== 'count' ? 'on' : ''}" data-act="chartMode" data-m="max">Schwerste Route</button>
+          <button class="${ui.chartMode === 'count' ? 'on' : ''}" data-act="chartMode" data-m="count">Routen gesamt</button>
+        </div>` : ''}
       <div class="chart" id="chart1"></div>
     </section>` : ''}
 
     <section>
       <h2>Touren (${filteredList.length})</h2>
       ${all.length > 6 ? `<input class="search" type="search" placeholder="Suchen…" data-bind="sportSearch" value="${esc(ui.sportSearch)}">` : ''}
-      <div id="entrylist">${entryListHTML(filteredList, all)}</div>
+      <div id="entrylist" data-tl="date">${entryListHTML(filteredList, all)}</div>
     </section>
-    ${timelineHTML()}
   </main>`;
 }
-
 function entryListHTML(list, all) {
-  ui.tlList = list;
-  if (list.length >= 8) afterRender.push(setupTimeline);
   return list.length ? list.map(e => entryRowHTML(e, false)).join('') : `<p class="empty">${all.length ? 'Keine Treffer für diese Auswahl.' : 'Noch keine Touren.'}</p>`;
 }
 
 // =====================================================================
-// Zeitleiste links an der Tourenliste (für Linkshänder):
-// Griff anfassen und ziehen springt schnell durch die Touren, das Datum erscheint groß in der Bildschirmmitte.
-// Antippen der Leiste springt direkt an die Stelle; normales Scrollen am Rand bleibt möglich.
+// Zeitleiste links an langen Listen (für Linkshänder), auf allen Seiten:
+// Eine Liste mit data-tl="date" (Zeilen mit data-tl-key = ISO-Datum) oder data-tl="alpha"
+// (data-tl-key = Name) bekommt ab 8 Zeilen die Leiste. Griff ziehen springt durch die Liste,
+// Monat/Datum bzw. Anfangsbuchstabe erscheint groß in der Bildschirmmitte. Antippen der Leiste springt direkt.
 // =====================================================================
-const timelineHTML = () => `<div class="tl" id="tl" aria-hidden="true">
-  <div class="tl-track"></div><div class="tl-years"></div><div class="tl-thumb"></div>
-</div><div class="tl-bubble" id="tlBubble" hidden></div>`;
-let tlState = null;
+const TL_MIN = 8;
+let tlState = null, tlList = null;
 const MONTHS = ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
+const tlRows = list => list ? [...list.children].filter(x => x.dataset.tlKey !== undefined) : [];
+const tlMark = (list, key) => list.dataset.tl === 'date' ? (key || '').slice(0, 4) : (key || '?').trim().charAt(0).toUpperCase();
 
-function setupTimeline() {
-  const tl = $('#tl'), list = ui.tlList || [];
-  if (!tl) return;
-  tl.classList.toggle('on', list.length >= 8);
-  // Jahresmarken an der Stelle der ersten (neuesten) Tour eines Jahres
-  const n = list.length, seen = new Set(), marks = [];
-  list.forEach((e, i) => {
-    const y = (e.date || '').slice(0, 4);
-    if (y && !seen.has(y)) { seen.add(y); marks.push({ y, f: n > 1 ? i / (n - 1) : 0 }); }
-  });
-  let last = -1;
-  $('.tl-years', tl).innerHTML = marks.filter(m => { if (m.f - last < 0.06) return false; last = m.f; return true; })
-    .map(m => `<span style="top:${(m.f * 100).toFixed(1)}%">${esc(m.y)}</span>`).join('');
-  updateTimeline();
+function ensureTimeline() {
+  if (!$('#tl')) document.body.insertAdjacentHTML('beforeend', `<div class="tl" id="tl" aria-hidden="true">
+    <div class="tl-track"></div><div class="tl-years"></div><div class="tl-thumb"></div>
+  </div><div class="tl-bubble" id="tlBubble" hidden></div>`);
+  return $('#tl');
 }
 
-// Leiste neben der sichtbaren Liste platzieren und den Griff an die aktuelle Position setzen
+// Welche lange Liste steht gerade am meisten im Bild?
+function activeTlList() {
+  const headBottom = $('header.top')?.getBoundingClientRect().bottom || 60;
+  let best = null, bestH = 140;
+  for (const l of $$('[data-tl]')) {
+    if (tlRows(l).length < TL_MIN) continue;
+    const r = l.getBoundingClientRect();
+    const h = Math.min(innerHeight - 16, r.bottom) - Math.max(headBottom + 8, r.top);
+    if (h > bestH) { best = l; bestH = h; }
+  }
+  return best;
+}
+
 function updateTimeline() {
-  const tl = $('#tl'), list = $('#entrylist');
-  if (!tl || !list) return;
+  const tl = ensureTimeline();
+  $$('[data-tl]').forEach(l => l.classList.toggle('with-tl', tlRows(l).length >= TL_MIN));
+  if (tlState?.active) return;
+  const list = activeTlList();
+  tl.classList.toggle('visible', !!list);
+  if (!list) { tlList = null; return; }
+  if (list !== tlList || list.dataset.tlSig !== String(tlRows(list).length)) {
+    tlList = list;
+    list.dataset.tlSig = String(tlRows(list).length);
+    // Marken: Jahre bzw. Anfangsbuchstaben an der Stelle ihrer ersten Zeile
+    const rows = tlRows(list), n = rows.length, seen = new Set(), marks = [];
+    rows.forEach((row, i) => {
+      const k = tlMark(list, row.dataset.tlKey);
+      if (k && !seen.has(k)) { seen.add(k); marks.push({ k, f: n > 1 ? i / (n - 1) : 0 }); }
+    });
+    let last = -1;
+    $('.tl-years', tl).innerHTML = marks.filter(m => { if (m.f - last < 0.06) return false; last = m.f; return true; })
+      .map(m => `<span style="top:${(m.f * 100).toFixed(1)}%">${esc(m.k)}</span>`).join('');
+    tl.classList.toggle('alpha', list.dataset.tl === 'alpha');
+  }
   const r = list.getBoundingClientRect();
   const headBottom = $('header.top')?.getBoundingClientRect().bottom || 60;
   const top = Math.max(headBottom + 8, r.top), bottom = Math.min(innerHeight - 16, r.bottom);
-  const show = tl.classList.contains('on') && bottom - top > 140;
-  tl.classList.toggle('visible', show);
-  list.classList.toggle('with-tl', tl.classList.contains('on'));
-  if (!show) return;
   tl.style.top = `${top}px`;
   tl.style.bottom = `${innerHeight - bottom}px`;
-  if (tlState?.active) return;
-  // Welche Tour steht gerade in der Bildschirmmitte?
-  const rows = $$('#entrylist > .swipe');
-  if (!rows.length) return;
-  const mid = innerHeight / 2;
+  // Griff an die Zeile in der Bildschirmmitte
+  const rows = tlRows(list), mid = innerHeight / 2;
   let i = rows.findIndex(row => row.getBoundingClientRect().bottom >= mid);
   if (i < 0) i = rows.length - 1;
   setThumb(rows.length > 1 ? i / (rows.length - 1) : 0);
@@ -1036,37 +1056,45 @@ window.addEventListener('scroll', () => { if (!tlState?.active) updateTimeline()
 window.addEventListener('resize', () => updateTimeline());
 
 function timelinePick(y) {
-  const tl = $('#tl'), track = $('.tl-track', tl), list = ui.tlList || [];
-  const rows = $$('#entrylist > .swipe');
-  if (!list.length || !rows.length) return;
-  const r = track.getBoundingClientRect();
+  const tl = $('#tl'), list = tlList, rows = tlRows(list);
+  if (!rows.length) return;
+  const r = $('.tl-track', tl).getBoundingClientRect();
+  if (!(r.height > 0)) return;
   const f = Math.min(1, Math.max(0, (y - r.top) / r.height));
-  const i = Math.round(f * (rows.length - 1));
-  const e = list[i], row = rows[i];
-  if (!e || !row) return;
+  const i = Math.round(f * (rows.length - 1)), row = rows[i];
+  if (!row) return;
   setThumb(rows.length > 1 ? i / (rows.length - 1) : 0);
   if (tlState && tlState.i !== i) {
     tlState.i = i;
-    $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit'));
+    $$('.tl-hit').forEach(x => x.classList.remove('tl-hit'));
     row.classList.add('tl-hit');
     const rr = row.getBoundingClientRect();
     window.scrollTo(0, window.scrollY + rr.top - innerHeight / 2 + rr.height / 2);
   }
-  const d = e.date ? new Date(toTs(e.date)) : null;
+  const key = row.dataset.tlKey, title = esc(row.dataset.tlTitle || '');
   const b = $('#tlBubble');
-  b.innerHTML = d ? `<b>${MONTHS[d.getMonth()]} ${d.getFullYear()}</b><span>${fmtDate(d.getTime())} · ${esc(entryTitle(e, sportById(e.sportId)))}</span>` : `<b>${esc(entryTitle(e, sportById(e.sportId)))}</b>`;
+  if (list.dataset.tl === 'date' && key) {
+    const d = new Date(toTs(key));
+    b.innerHTML = `<b>${MONTHS[d.getMonth()]} ${d.getFullYear()}</b><span>${fmtDate(d.getTime())}${title ? ` · ${title}` : ''}</span>`;
+  } else {
+    b.innerHTML = `<b class="tl-letter">${esc(tlMark(list, key))}</b><span>${title}</span>`;
+  }
   b.style.top = `${Math.min(innerHeight - 60, Math.max(90, y))}px`;
   b.hidden = false;
 }
+const tlClear = ms => setTimeout(() => {
+  if (tlState) return;
+  const b = $('#tlBubble'); if (b) b.hidden = true;
+  $$('.tl-hit').forEach(x => x.classList.remove('tl-hit'));
+}, ms);
 
 // Griff anfassen: sofort aktiv
 document.addEventListener('pointerdown', ev => {
-  const th = ev.target.closest?.('#tl.visible .tl-thumb'); if (!th) return;
+  const th = ev.target.closest?.('#tl.visible .tl-thumb'); if (!th || !tlList) return;
   ev.preventDefault();
-  const tl = $('#tl');
   tlState = { id: ev.pointerId, active: true, i: -1 };
   try { th.setPointerCapture(ev.pointerId); } catch {}
-  tl.classList.add('active');
+  $('#tl').classList.add('active');
   timelinePick(ev.clientY);
 });
 document.addEventListener('pointermove', ev => {
@@ -1076,20 +1104,20 @@ document.addEventListener('pointermove', ev => {
 const tlEnd = ev => {
   if (!tlState || ev.pointerId !== tlState.id) return;
   tlState = null;
-  const tl = $('#tl'); if (tl) tl.classList.remove('active');
-  const b = $('#tlBubble'); if (b) b.hidden = true;
-  setTimeout(() => $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit')), 700);
+  $('#tl')?.classList.remove('active');
+  $('#tlBubble').hidden = true;
+  tlClear(700);
   updateTimeline();
 };
 document.addEventListener('pointerup', tlEnd);
 document.addEventListener('pointercancel', tlEnd);
 // Antippen der Leiste: direkt an diese Stelle springen
 document.addEventListener('click', ev => {
-  if (!ev.target.closest?.('#tl.visible') || ev.target.closest('.tl-thumb')) return;
+  if (!ev.target.closest?.('#tl.visible') || ev.target.closest('.tl-thumb') || !tlList) return;
   tlState = { id: -1, active: false, i: -1 };
   timelinePick(ev.clientY);
   tlState = null;
-  setTimeout(() => { const b = $('#tlBubble'); if (b) b.hidden = true; $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit')); }, 900);
+  tlClear(900);
 });
 
 // =====================================================================
@@ -1137,16 +1165,81 @@ function majorTicks(fam, sc, lo, hi) {
   return ticks;
 }
 
+// Routen gesamt: aufsummierte Anzahl gekletterter Routen im gewählten Zeitraum (gleiche Filter)
+function drawCountChart(sp, entries, el) {
+  const { from, to } = chartWindow(entries, sp);
+  const head = `<div class="chart-head"><h3>Routen gesamt</h3></div>`;
+  const byDay = new Map();
+  for (const e of entries) {
+    const t = toTs(e.date);
+    if (t < from || t > to) continue;
+    const n = matchingRoutes(e, sp, ui.filterTags, ui.filterStyles).length;
+    if (!n) continue;
+    const d = byDay.get(t) || { t, n: 0, entries: [] };
+    d.n += n; d.entries.push(e); byDay.set(t, d);
+  }
+  const days = [...byDay.values()].sort((a, b) => a.t - b.t);
+  if (!days.length) { el.innerHTML = `${head}<div class="chart-empty">Keine Routen in dieser Auswahl</div>`; return; }
+  let sum = 0;
+  for (const d of days) { sum += d.n; d.sum = sum; }
+
+  // runde Schritte für die Y-Achse (1, 2, 5, 10, 20, 50 …)
+  const raw = sum / 4, mag = 10 ** Math.floor(Math.log10(Math.max(1, raw)));
+  const stepY = [1, 2, 5, 10].map(k => k * mag).find(s => s >= raw) || mag * 10;
+  const maxY = Math.max(stepY, Math.ceil(sum / stepY) * stepY);
+
+  const W = Math.max(280, el.clientWidth), H = 220, m = { l: 40, r: 14, t: 16, b: 26 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const x = t => m.l + (to === from ? iw / 2 : (t - from) / (to - from) * iw);
+  const y = v => m.t + ih - (v / maxY) * ih;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Routen gesamt">`;
+  for (let v = 0; v <= maxY; v += stepY) {
+    svg += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}"/><text class="tick" x="${m.l - 6}" y="${(y(v) + 4).toFixed(1)}" text-anchor="end">${v}</text>`;
+  }
+  const nX = W < 420 ? 3 : 5;
+  for (let i = 0; i < nX; i++) {
+    const t = from + (to - from) * (i / (nX - 1));
+    svg += `<text class="tick" x="${x(t).toFixed(1)}" y="${H - 6}" text-anchor="${i === 0 ? 'start' : i === nX - 1 ? 'end' : 'middle'}">${fmtDateShort(t)}</text>`;
+  }
+  // Treppenlinie: bleibt waagerecht bis zum nächsten Klettertag
+  let d = `M${x(from).toFixed(1)},${y(0).toFixed(1)}`, prev = 0;
+  for (const p of days) d += `L${x(p.t).toFixed(1)},${y(prev).toFixed(1)}L${x(p.t).toFixed(1)},${y(p.sum).toFixed(1)}`, prev = p.sum;
+  d += `L${x(to).toFixed(1)},${y(prev).toFixed(1)}`;
+  svg += `<path class="line s1" d="${d}"/>`;
+  for (const p of days) svg += `<circle class="dot s1" cx="${x(p.t).toFixed(1)}" cy="${y(p.sum).toFixed(1)}" r="3.5"/>`;
+  svg += `<line class="cross" x1="0" x2="0" y1="${m.t}" y2="${m.t + ih}" visibility="hidden"/>`;
+  svg += `<rect class="hit" x="${m.l - 10}" y="0" width="${iw + 20}" height="${H}"/></svg>`;
+  el.innerHTML = `${head}<div class="plot">${svg}<div class="tip" hidden></div></div>`;
+
+  const plot = $('.plot', el), tip = $('.tip', plot), cross = $('.cross', plot), hit = $('.hit', plot), svgEl = $('svg', plot);
+  const show = ev => {
+    const r = svgEl.getBoundingClientRect();
+    const px = (ev.clientX - r.left) * (W / r.width);
+    let best = days[0];
+    for (const p of days) if (Math.abs(x(p.t) - px) < Math.abs(x(best.t) - px)) best = p;
+    const X = x(best.t);
+    cross.setAttribute('x1', X); cross.setAttribute('x2', X); cross.setAttribute('visibility', 'visible');
+    tip.dataset.act = 'openEntry';
+    tip.dataset.id = best.entries[0].id;
+    tip.classList.add('tappable');
+    tip.innerHTML = `<div class="tip-date">${fmtDate(best.t)} · ${esc(entryTitle(best.entries[0], sp))}<span class="chev">›</span></div><div><b>${best.n}</b> ${best.n === 1 ? 'Route' : 'Routen'} an diesem Tag</div><div><b>${best.sum}</b> Routen gesamt</div>`;
+    tip.hidden = false;
+    tip.style.left = `${Math.min(Math.max(X / W * r.width, 105), r.width - 105)}px`;
+  };
+  hit.addEventListener('pointerdown', show);
+  hit.addEventListener('pointermove', ev => { if (ev.buttons || ev.pointerType === 'mouse') show(ev); });
+}
+
 function drawSportChart(sp, entries) {
   const el = $('#chart1');
   if (!el) return;
   const sc = activeScale(sp);
   const fam = SCALES.FAMILIES[sp.scaleFamily];
   if (!fam) { el.innerHTML = ''; return; }
+  if (sp.kind === 'routes' && ui.chartMode === 'count') return drawCountChart(sp, entries, el);
   const scLabel = fam.scales.find(s => s.key === sc)?.label || sc;
-  const legend = `<div class="legend"><span><i class="sw s1"></i>Schwerste Route</span><span><i class="sw s2"></i>Weitere Routen</span></div>`;
   const { from, to } = chartWindow(entries, sp);
-  const head = `<div class="chart-head"><h3>Schwierigkeitsverlauf (${esc(scLabel)})</h3>${legend}</div>`;
+  const head = `<div class="chart-head"><h3>Schwerste Route je Tag (${esc(scLabel)})</h3></div>`;
   const pts = [];
   if (sp.kind === 'routes') {
     for (const e of entries) {
@@ -1216,11 +1309,7 @@ function drawSportChart(sp, entries) {
     svg += `<text class="tick" x="${x(t).toFixed(1)}" y="${H - 6}" text-anchor="${i === 0 ? 'start' : i === nX - 1 ? 'end' : 'middle'}">${fmtDateShort(t)}</text>`;
   }
 
-  // Alle Routenpunkte (sekundär)
-  for (const p of pts) {
-    svg += `<circle class="dot s2" cx="${x(p.t).toFixed(1)}" cy="${y(p.idx).toFixed(1)}" r="3.5"/>`;
-  }
-  // Max-Linie
+  // Nur die schwerste Route je Tag
   if (maxPts.length) {
     const d = maxPts.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.t).toFixed(1)},${y(p.idx).toFixed(1)}`).join('');
     svg += `<path class="line s1" d="${d}"/>`;
@@ -1600,7 +1689,8 @@ function helpContent() {
       '„+ Tour“ erfasst direkt eine neue Tour für diese Sportart.',
       ...(sportHasChart(sp) ? [
         'Die Schwierigkeitsskala stellst du direkt auf der Karte um – alle Touren im Diagramm, in den Kacheln und in der Liste werden umgerechnet angezeigt, egal in welcher Skala sie eingetragen wurden.',
-        'Über die Chips filterst du nach Disziplin und Begehungsart. Mit dem Schieberegler „Zeitraum“ wählst du zwischen dem letzten Monat (rechts) und allen Touren (ganz links).',
+        'Über die Chips filterst du nach einer Disziplin und einer Begehungsart; nochmal antippen zeigt wieder alle. Mit dem Schieberegler „Zeitraum“ wählst du zwischen dem letzten Monat (rechts) und allen Touren (ganz links).',
+        ...(sp?.kind === 'routes' ? ['Der Umschalter über dem Diagramm wechselt zwischen „Schwerste Route“ (schwerste Route je Tag) und „Routen gesamt“ (Anzahl gekletterter Routen über die Zeit).'] : []),
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
       ] : []),
       'Links neben der Tourenliste ist eine Zeitleiste: den Griff anfassen und ziehen springt schnell durch die Touren, Monat und Datum erscheinen groß in der Mitte. Antippen der Leiste springt direkt an die Stelle.',
@@ -1631,7 +1721,8 @@ function helpContent() {
   }
   return ['Du befindest dich auf der <b>Startseite</b>.', li([
     '<b>Tour hinzufügen</b> oben legt sofort eine neue Tour für eine beliebige Sportart an.',
-    '<b>Letzte Touren</b> zeigt die neuesten Touren und lässt sich aufklappen.',
+    '<b>Letzte Touren</b> zeigt die neuesten Touren und lässt sich aufklappen. Aufgeklappt gibt es links eine Zeitleiste zum schnellen Springen.',
+    'Lange Listen ohne Datum (z. B. Sportarten) sind alphabetisch; ihre Leiste springt nach Anfangsbuchstabe.',
     '<b>Sportarten</b> öffnet die Übersicht der jeweiligen Sportart. Mit „+ Sportart“ legst du eigene Sportarten an.',
     'Nach links wischen über eine Tour oder Sportart → „Löschen“.',
     'Alle Eingaben speichern lokal automatisch. Über den Sync-Knopf oben rechts exportierst du deine mehrblättrige <code>Tourenbericht.xlsx</code> („Sichern“) oder lädst sie wieder („Laden“).',
@@ -1674,16 +1765,17 @@ const ACTIONS = {
   },
   filterTag(el) {
     const v = el.dataset.v;
-    if (!v) ui.filterTags = [];
-    else if (ui.filterTags.includes(v)) ui.filterTags = ui.filterTags.filter(x => x !== v);
-    else ui.filterTags = [...ui.filterTags, v];
+    // immer nur eine Disziplin; nochmal antippen = Alle
+    ui.filterTags = !v || ui.filterTags.includes(v) ? [] : [v];
     render();
   },
   filterStyle(el) {
     const v = el.dataset.v;
-    if (!v) ui.filterStyles = [];
-    else if (ui.filterStyles.includes(v)) ui.filterStyles = ui.filterStyles.filter(x => x !== v);
-    else ui.filterStyles = [...ui.filterStyles, v];
+    ui.filterStyles = !v || ui.filterStyles.includes(v) ? [] : [v];
+    render();
+  },
+  chartMode(el) {
+    ui.chartMode = el.dataset.m;
     render();
   },
   openEntry(el) { if (el.dataset.id) go(`#/entry/${el.dataset.id}`); },
@@ -1901,7 +1993,7 @@ const ACTIONS = {
 };
 
 const BIND = {
-  homeSportSearch(el) { ui.homeSportSearch = el.value; $('#sportlist').innerHTML = homeSportsHTML(); },
+  homeSportSearch(el) { ui.homeSportSearch = el.value; $('#sportlist').innerHTML = homeSportsHTML(); tlList = null; updateTimeline(); },
   rangeSlide(el) {
     // Nur Diagramm und Beschriftung neu zeichnen, damit der Regler beim Ziehen nicht ersetzt wird
     ui.range = RANGE_STEPS[+el.value] ?? 'all';

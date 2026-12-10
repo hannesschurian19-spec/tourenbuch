@@ -94,6 +94,7 @@ h3 { margin: 0; font-size: 15px; }
 .range-slider { margin: 4px 0 8px; }
 .range-slider .filter-label b { color: var(--text); font-weight: 600; }
 .range-slider input[type=range] { width: 100%; margin: 6px 0 0; accent-color: var(--accent); height: 28px; }
+.chart-switch { margin: 4px 0 8px; }
 .range-ends { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
 
 /* Nach links wischen -> Löschen */
@@ -235,8 +236,8 @@ input::placeholder, textarea::placeholder { color: var(--ghost); opacity: 1; }
   position: fixed; z-index: 4; width: 34px; left: max(0px, calc(50vw - 320px - 40px));
   -webkit-user-select: none; user-select: none; touch-action: pan-y; display: none; cursor: pointer;
 }
-.tl.on.visible { display: block; }
-@media (max-width: 720px) { #entrylist.with-tl { padding-left: 26px; } }
+.tl.visible { display: block; }
+@media (max-width: 720px) { [data-tl].with-tl { padding-left: 26px; } }
 .tl-track { position: absolute; top: 0; bottom: 0; left: 8px; width: 3px; border-radius: 2px; background: var(--line); }
 .tl.active .tl-track { background: var(--accent-soft); }
 .tl-years { position: absolute; top: 0; bottom: 0; left: 15px; pointer-events: none; }
@@ -264,6 +265,8 @@ input::placeholder, textarea::placeholder { color: var(--ghost); opacity: 1; }
 }
 .tl-bubble[hidden] { display: none; }
 .tl-bubble b { font-size: 20px; }
+.tl-bubble b.tl-letter { font-size: 40px; line-height: 1.1; }
+.tl.alpha .tl-years span { transform: translateY(-50%); }
 .tl-bubble span { font-size: 13px; opacity: .92; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .swipe.tl-hit .row { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 12px; color: var(--muted); }
