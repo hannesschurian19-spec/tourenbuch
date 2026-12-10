@@ -858,7 +858,10 @@ function sportHighlightsHTML(sport, list) {
   if (sport.kind === 'routes') {
     const totalRoutes = list.reduce((a, e) => a + (e.routes || []).length, 0);
     const bestTile = (label, best) => tile(label, best ? best.grade : '–', best ? `${best.route.name || entryTitle(best.entry, sport)} · ${fmtDateShort(toTs(best.entry.date))}` : '');
-    tiles.push(bestTile('Schwerste Route', hardestRouteOf(list, sport)));
+    // Schwerste Route = schwerste Rotpunkt-Begehung draußen (Touren ohne Disziplin „Indoor“)
+    const hasRp = (sport.styles || []).includes('Rotpunkt');
+    const outdoor = list.filter(e => !(e.tags || []).includes('Indoor'));
+    tiles.push(bestTile('Schwerste Route', hasRp ? hardestRouteOf(outdoor, sport, [], ['Rotpunkt']) : hardestRouteOf(list, sport)));
     tiles.push(tile('Routen', String(totalRoutes), `${list.length} ${list.length === 1 ? 'Tour' : 'Touren'}`));
     // Schwerste Route je Disziplin und beste je Begehungsart (nur mit Daten)
     const tags = [...new Set([...(sport.tags || []), ...list.flatMap(e => e.tags || [])])];
@@ -1692,6 +1695,7 @@ function helpContent() {
         'Über die Chips filterst du nach einer Disziplin und einer Begehungsart; nochmal antippen zeigt wieder alle. Mit dem Schieberegler „Zeitraum“ wählst du zwischen dem letzten Monat (rechts) und allen Touren (ganz links).',
         ...(sp?.kind === 'routes' ? ['Der Umschalter über dem Diagramm wechselt zwischen „Schwerste Route“ (schwerste Route je Tag) und „Routen gesamt“ (Anzahl gekletterter Routen über die Zeit).'] : []),
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
+      ...(sp?.styles?.includes('Rotpunkt') ? ['Die Kachel „Schwerste Route“ zählt nur Rotpunkt-Begehungen draußen (ohne Indoor). Darunter stehen die schwersten Routen je Disziplin und je Begehungsart.'] : []),
       ] : []),
       'Links neben der Tourenliste ist eine Zeitleiste: den Griff anfassen und ziehen springt schnell durch die Touren, Monat und Datum erscheinen groß in der Mitte. Antippen der Leiste springt direkt an die Stelle.',
       'Nach links wischen über eine Tour → „Löschen“.',
@@ -1790,6 +1794,7 @@ const ACTIONS = {
     const on = form.tags.includes(t) ? form.tags.filter(x => x !== t) : [...form.tags, t];
     const order = sp?.tags || [];
     form.tags = on.sort((a, b) => (order.indexOf(a) + 1 || 999) - (order.indexOf(b) + 1 || 999));
+    ui.mpOpen = null; // nach der Auswahl schließen; für eine weitere Disziplin erneut öffnen
     render();
   },
   setFormScale(el) {
@@ -1823,8 +1828,7 @@ const ACTIONS = {
     if (!form) return;
     const sp = sportById(form.sportId);
     const sc = activeScale(sp);
-    const prev = form.routes[form.routes.length - 1];
-    form.routes.push({ grade: prev?.grade || '', scale: form.scale || sc, name: '', style: '' });
+    form.routes.push({ grade: '', scale: form.scale || sc, name: '', style: '' });
     render();
     const names = $$('#routeslist .r-name');
     if (names.length) names[names.length - 1].focus();
