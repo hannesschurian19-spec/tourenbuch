@@ -1,0 +1,1871 @@
+'use strict';
+/* Tourenbuch – Kletter- und Bergsport-Tagebuch
+   Daten liegen lokal im App-Speicher (localStorage + IndexedDB für Fotos/Videos).
+   „Sichern“ exportiert Tourenbericht.xlsx über das Teilen-Menü, „Laden“ stellt sie wieder her. */
+
+// =====================================================================
+// Konstanten & Speicher
+// =====================================================================
+const FILE_NAME = 'Tourenbericht.xlsx';
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+const LS = {
+  init: 'tb_init',
+  sports: 'tb_sports',
+  entries: 'tb_entries',
+  dirty: 'tb_dirty',
+  lastExport: 'tb_last_export',
+  feedback: 'tb_feedback',
+};
+
+const SP_SHEET = 'Sportarten';
+const FB_SHEET = 'Feedback';
+const FB_HEAD = ['Datum', 'Uhrzeit', 'Seite', 'Überschrift', 'Beschreibung'];
+const DATE_FMT = 'dd.mm.yyyy';
+
+// =====================================================================
+// Hilfsfunktionen
+// =====================================================================
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const pad = n => String(n).padStart(2, '0');
+const isoToday = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const hhmm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const fmtNum = n => (n == null || n === '' || isNaN(n)) ? '' : String(Math.round(n * 100) / 100).replace('.', ',');
+const parseNum = s => {
+  if (s == null) return null;
+  if (typeof s === 'number') return isFinite(s) ? s : null;
+  const t = String(s).trim().replace(',', '.');
+  if (t === '') return null;
+  const n = Number(t);
+  return isFinite(n) ? n : null;
+};
+const loadJSON = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
+const saveJSON = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove('show'), 2600);
+}
+
+// Excel-Datum (Seriennummer) <-> ISO-Text
+const EXCEL_EPOCH = Date.UTC(1899, 11, 30);
+function isoToSerial(s) {
+  if (!s) return null;
+  const [y, m, d] = String(s).split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return (Date.UTC(y, m - 1, d) - EXCEL_EPOCH) / 864e5;
+}
+function toISODate(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') {
+    const d = new Date(EXCEL_EPOCH + Math.round(v * 864e5));
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  }
+  if (v instanceof Date) return isNaN(v) ? null : `${v.getFullYear()}-${pad(v.getMonth() + 1)}-${pad(v.getDate())}`;
+  const s = String(v).trim();
+  let m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$/);
+  if (m) { let y = +m[3]; if (y < 100) y += 2000; return `${y}-${pad(+m[2])}-${pad(+m[1])}`; }
+  m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${pad(+m[2])}-${pad(+m[3])}`;
+  return null;
+}
+function toTime(v) {
+  if (v == null || v === '') return '';
+  if (typeof v === 'number') { const mins = Math.round((v % 1) * 1440); return `${pad(Math.floor(mins / 60) % 24)}:${pad(mins % 60)}`; }
+  if (v instanceof Date) return hhmm(new Date(v.getTime() + 30e3));
+  const m = String(v).trim().match(/^(\d{1,2}):(\d{2})/);
+  return m ? `${pad(+m[1])}:${m[2]}` : '';
+}
+const toTs = date => {
+  if (!date) return Date.now();
+  const [y, m, d] = String(date).split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1, 12, 0, 0).getTime();
+};
+const fmtDate = t => { const d = new Date(t); return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`; };
+const fmtDateISO = s => s ? fmtDate(toTs(s)) : '–';
+const fmtDateShort = t => { const d = new Date(t); return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${String(d.getFullYear()).slice(2)}`; };
+
+// =====================================================================
+// IndexedDB-Speicher für Fotos & Videos
+// =====================================================================
+const idb = (() => {
+  let p;
+  const open = () => p || (p = new Promise((res, rej) => {
+    const r = indexedDB.open('tourenbericht', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const tx = async (mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('kv', mode);
+      const req = fn(t.objectStore('kv'));
+      t.oncomplete = () => res(req && req.result);
+      t.onerror = () => rej(t.error);
+    });
+  };
+  return {
+    get: k => tx('readonly', s => s.get(k)),
+    set: (k, v) => tx('readwrite', s => s.put(v, k)),
+    del: k => tx('readwrite', s => s.delete(k)),
+  };
+})();
+
+// =====================================================================
+// Zustand
+// =====================================================================
+const state = {
+  sports: [],
+  entries: [],
+};
+
+const ui = {
+  recentExpanded: false,
+  sportSearch: '',
+  homeSportSearch: '',
+  range: 'all',
+  filterTags: [],
+  filterStyles: [],
+  addPicker: false,
+  sync: false,
+  help: false,
+  rename: null,
+  customTagText: '',
+};
+
+let form = null;         // aktuelles Eintragsformular
+let sportBuilder = null; // Formular für neue Sportart
+let fbForm = null;
+let afterRender = [];
+
+const sportById = id => state.sports.find(s => s.id === id);
+const entryById = id => state.entries.find(e => e.id === id);
+const entriesOfSport = sportId => state.entries.filter(e => e.sportId === sportId).sort(sortEntriesDesc);
+const sortEntriesDesc = (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '');
+
+function saveSports() { saveJSON(LS.sports, state.sports); markDirty(); }
+function saveEntries() { saveJSON(LS.entries, state.entries); markDirty(); }
+function markDirty() { localStorage.setItem(LS.dirty, '1'); updateSaveBadge(); }
+
+// =====================================================================
+// Skalen- & Routen-Helfer
+// =====================================================================
+function activeScale(sport) {
+  if (!sport?.scaleFamily) return '';
+  return sport.scale || SCALES.FAMILIES[sport.scaleFamily]?.defaultScale || '';
+}
+
+function routeDisplayGrade(route, targetScale) {
+  if (!route?.grade) return '';
+  const srcScale = route.scale || targetScale;
+  return SCALES.convert(route.grade, srcScale, targetScale);
+}
+
+function routeIndex(route, sport) {
+  if (!route?.grade || !sport?.scaleFamily) return null;
+  const srcScale = route.scale || activeScale(sport);
+  return SCALES.indexOf(route.grade, srcScale);
+}
+
+function matchingRoutes(entry, sport, tagsFilter = [], stylesFilter = []) {
+  const routes = entry.routes || [];
+  if (tagsFilter.length && !(entry.tags || []).some(t => tagsFilter.includes(t))) return [];
+  return routes.filter(r => {
+    if (stylesFilter.length && !stylesFilter.includes(r.style || '')) return false;
+    return true;
+  });
+}
+
+function hardestRouteOf(entries, sport, tagsFilter = [], stylesFilter = []) {
+  const sc = activeScale(sport);
+  let best = null;
+  for (const e of entries) {
+    for (const r of matchingRoutes(e, sport, tagsFilter, stylesFilter)) {
+      const idx = routeIndex(r, sport);
+      if (idx == null) continue;
+      if (!best || idx > best.idx) {
+        best = { idx, grade: routeDisplayGrade(r, sc), route: r, entry: e };
+      }
+    }
+  }
+  return best;
+}
+
+function entryTitle(e, sport) {
+  const d = e.data || {};
+  return d.gebiet || d.berg || d.route || d.ort || d.name || (d.bemerkung ? d.bemerkung.slice(0, 48) : '') || sport?.name || 'Tour';
+}
+
+function entrySummaryRight(e, sport) {
+  if (!sport) return '';
+  if (sport.kind === 'routes') {
+    const sc = activeScale(sport);
+    const best = hardestRouteOf([e], sport);
+    const n = (e.routes || []).length;
+    if (best) return `${best.grade}${n > 1 ? ` · ${n} R.` : ''}`;
+    return n ? `${n} ${n === 1 ? 'Route' : 'Routen'}` : '';
+  }
+  const d = e.data || {};
+  if (d.hm != null && d.hm !== '') return `${fmtNum(d.hm)} hm`;
+  if (d.hoehe != null && d.hoehe !== '') return `${fmtNum(d.hoehe)} m`;
+  // Fallback für eigene Sportarten mit erstem Zahlenfeld
+  for (const f of sport.fields || []) {
+    if (f.type === 'number' && d[f.key] != null && d[f.key] !== '') {
+      return `${fmtNum(d[f.key])}${f.unit ? ' ' + f.unit : ''}`;
+    }
+    if (f.type === 'grade' && d[f.key]) {
+      const sc = activeScale(sport);
+      return SCALES.convert(d[f.key], d[`${f.key}_scale`] || sc, sc);
+    }
+  }
+  return '';
+}
+
+// =====================================================================
+// Excel Export / Import (ein Blatt pro Sportart)
+// =====================================================================
+function sanitizeSheet(n) {
+  const s = String(n || 'Sportart').replace(/[\\/?*[\]:]/g, '').replace(/^'+|'+$/g, '').trim();
+  return (s || 'Sportart').slice(0, 31);
+}
+function uniqueSheet(name, takenSet) {
+  const base = sanitizeSheet(name);
+  let s = base, i = 2;
+  while (takenSet.has(s.toLowerCase())) { const suf = ` ${i++}`; s = base.slice(0, 31 - suf.length) + suf; }
+  takenSet.add(s.toLowerCase());
+  return s;
+}
+function setDateFormat(ws, col, rows) {
+  for (let r = 1; r <= rows; r++) {
+    const c = ws[XLSX.utils.encode_cell({ r, c: col })];
+    if (c && c.t === 'n') c.z = DATE_FMT;
+  }
+}
+
+function sportsOverviewSheet() {
+  const head = ['ID', 'Name', 'Typ', 'Blatt', 'Skalenfamilie', 'Skala', 'Diagramm', 'Tags', 'Stile', 'Erstellt', 'Felder (JSON)'];
+  const aoa = [head, ...state.sports.map(s => [
+    s.id, s.name, s.kind, s.sheet || sanitizeSheet(s.name),
+    s.scaleFamily || '', s.scale || '', s.showChart ? 'ja' : 'nein',
+    (s.tags || []).join(', '), (s.styles || []).join(', '),
+    isoToSerial(s.created || isoToday()), JSON.stringify(s.fields || []),
+  ])];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  setDateFormat(ws, 9, state.sports.length);
+  ws['!cols'] = [{ wch: 14 }, { wch: 18 }, { wch: 10 }, { wch: 18 }, { wch: 14 }, { wch: 10 }, { wch: 10 }, { wch: 30 }, { wch: 36 }, { wch: 12 }, { wch: 50 }];
+  return ws;
+}
+
+function sportEntriesSheet(sport) {
+  const list = entriesOfSport(sport.id).slice().reverse(); // chronologisch für Excel
+  const fields = sport.fields || [];
+  if (sport.kind === 'routes') {
+    const head = ['Eintrag-ID', 'Datum', 'Disziplinen', ...fields.map(f => f.label), 'Grad', 'Skala', 'Route', 'Stil', 'Hauptbild'];
+    const rows = [];
+    for (const e of list) {
+      const d = e.data || {};
+      const base = [e.id, isoToSerial(e.date), (e.tags || []).join(', '), ...fields.map(f => d[f.key] ?? null)];
+      const rs = e.routes?.length ? e.routes : [{ grade: '', scale: activeScale(sport), name: '', style: '' }];
+      for (const r of rs) {
+        rows.push([...base, r.grade || null, r.scale || activeScale(sport), r.name || null, r.style || null, e.photo || null]);
+      }
+    }
+    const ws = XLSX.utils.aoa_to_sheet([head, ...rows]);
+    setDateFormat(ws, 1, rows.length);
+    ws['!cols'] = [{ wch: 14 }, { wch: 12 }, { wch: 22 }, ...fields.map(f => ({ wch: f.type === 'textarea' ? 36 : 18 })), { wch: 10 }, { wch: 10 }, { wch: 26 }, { wch: 14 }, { wch: 18 }];
+    return ws;
+  }
+  const head = ['Eintrag-ID', 'Datum', ...fields.map(f => f.unit ? `${f.label} (${f.unit})` : f.label), ...(sport.tags?.length ? ['Tags'] : []), 'Hauptbild'];
+  const rows = list.map(e => {
+    const d = e.data || {};
+    return [
+      e.id, isoToSerial(e.date),
+      ...fields.map(f => {
+        if (f.type === 'grade' && d[f.key]) return `${d[f.key]}${d[`${f.key}_scale`] ? ` [${d[`${f.key}_scale`]}]` : ''}`;
+        return d[f.key] ?? null;
+      }),
+      ...(sport.tags?.length ? [(e.tags || []).join(', ')] : []),
+      e.photo || null,
+    ];
+  });
+  const ws = XLSX.utils.aoa_to_sheet([head, ...rows]);
+  setDateFormat(ws, 1, rows.length);
+  ws['!cols'] = [{ wch: 14 }, { wch: 12 }, ...fields.map(f => ({ wch: f.type === 'textarea' ? 40 : 18 })), ...(sport.tags?.length ? [{ wch: 20 }] : []), { wch: 18 }];
+  return ws;
+}
+
+function feedbackSheet(list) {
+  const rows = [...list].sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+  const ws = XLSX.utils.aoa_to_sheet([FB_HEAD, ...rows.map(f => [isoToSerial(f.date), f.time, f.page, f.title, f.text || ''])]);
+  setDateFormat(ws, 0, rows.length);
+  ws['!cols'] = [{ wch: 12 }, { wch: 8 }, { wch: 30 }, { wch: 30 }, { wch: 80 }];
+  return ws;
+}
+
+function buildWorkbook() {
+  const wb = XLSX.utils.book_new();
+  const taken = new Set([SP_SHEET.toLowerCase(), FB_SHEET.toLowerCase()]);
+  XLSX.utils.book_append_sheet(wb, sportsOverviewSheet(), SP_SHEET);
+  for (const sp of state.sports) {
+    const sName = uniqueSheet(sp.sheet || sp.name, taken);
+    sp.sheet = sName;
+    XLSX.utils.book_append_sheet(wb, sportEntriesSheet(sp), sName);
+  }
+  const fb = feedbackList();
+  if (fb.length) XLSX.utils.book_append_sheet(wb, feedbackSheet(fb), FB_SHEET);
+  return wb;
+}
+
+function exportExcel() {
+  const wb = buildWorkbook();
+  const ab = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+  const file = new File([ab], FILE_NAME, { type: XLSX_TYPE });
+  const done = () => {
+    localStorage.removeItem(LS.dirty);
+    localStorage.setItem(LS.lastExport, String(Date.now()));
+    toast('Gesichert');
+    render();
+  };
+  if (navigator.canShare && navigator.canShare({ files: [file] }) && matchMedia('(pointer: coarse)').matches) {
+    navigator.share({ files: [file] }).then(done).catch(e => { if (e.name !== 'AbortError') alert('Teilen fehlgeschlagen: ' + e.message); });
+  } else {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file); a.download = FILE_NAME;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    done();
+  }
+}
+
+async function importExcel(file) {
+  let wb;
+  try { wb = XLSX.read(await file.arrayBuffer(), { type: 'array' }); }
+  catch { alert('Die Datei konnte nicht gelesen werden.'); return; }
+
+  // Unterstützung für neues Mehrblatt-Format (Blatt „Sportarten“)
+  if (wb.Sheets[SP_SHEET]) {
+    const spRows = XLSX.utils.sheet_to_json(wb.Sheets[SP_SHEET], { header: 1, raw: true, defval: null }).slice(1);
+    const sports = [];
+    for (const r of spRows) {
+      if (!r[0]) continue;
+      let fields = [];
+      try { fields = JSON.parse(r[10] || '[]'); } catch { fields = []; }
+      sports.push({
+        id: String(r[0]),
+        name: String(r[1] ?? 'Sportart'),
+        kind: String(r[2] || 'tour'),
+        sheet: String(r[3] || sanitizeSheet(r[1])),
+        scaleFamily: r[4] ? String(r[4]) : null,
+        scale: r[5] ? String(r[5]) : '',
+        showChart: String(r[6] || '').toLowerCase() === 'ja',
+        tags: String(r[7] ?? '').split(',').map(x => x.trim()).filter(Boolean),
+        styles: String(r[8] ?? '').split(',').map(x => x.trim()).filter(Boolean),
+        created: toISODate(r[9]) || isoToday(),
+        fields,
+      });
+    }
+    const entries = [];
+    for (const sp of sports) {
+      const ws = wb.Sheets[sp.sheet] || wb.Sheets[sp.name];
+      if (!ws) continue;
+      const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+      const head = rows[0] || [];
+      const dataRows = rows.slice(1);
+      if (sp.kind === 'routes') {
+        const byId = new Map();
+        for (const r of dataRows) {
+          const date = toISODate(r[1]);
+          if (!date) continue;
+          const eid = r[0] ? String(r[0]) : uid();
+          const fields = sp.fields || [];
+          const gradeCol = 3 + fields.length;
+          if (!byId.has(eid)) {
+            const data = {};
+            fields.forEach((f, idx) => {
+              const v = r[3 + idx];
+              data[f.key] = f.type === 'number' ? parseNum(v) : (v != null ? String(v).trim() : '');
+            });
+            byId.set(eid, {
+              id: eid,
+              sportId: sp.id,
+              date,
+              createdAt: `${date}T12:00`,
+              data,
+              tags: String(r[2] ?? '').split(',').map(x => x.trim()).filter(Boolean),
+              routes: [],
+              photo: r[gradeCol + 4] ? String(r[gradeCol + 4]) : '',
+            });
+          }
+          const gr = r[gradeCol] != null ? String(r[gradeCol]).trim() : '';
+          const sc = r[gradeCol + 1] != null ? String(r[gradeCol + 1]).trim() : activeScale(sp);
+          const nm = r[gradeCol + 2] != null ? String(r[gradeCol + 2]).trim() : '';
+          const st = r[gradeCol + 3] != null ? String(r[gradeCol + 3]).trim() : '';
+          if (gr || nm || st) byId.get(eid).routes.push({ grade: gr, scale: sc, name: nm, style: st });
+        }
+        entries.push(...byId.values());
+      } else {
+        const fields = sp.fields || [];
+        const hasTags = !!(sp.tags?.length && head[2 + fields.length] === 'Tags');
+        const photoCol = 2 + fields.length + (hasTags ? 1 : 0);
+        for (const r of dataRows) {
+          const date = toISODate(r[1]);
+          if (!date) continue;
+          const data = {};
+          fields.forEach((f, idx) => {
+            const v = r[2 + idx];
+            if (f.type === 'number') data[f.key] = parseNum(v);
+            else if (f.type === 'grade' && v != null) {
+              const m = String(v).match(/^(.+?)\s*\[([a-z]+)\]$/i);
+              if (m) { data[f.key] = m[1].trim(); data[`${f.key}_scale`] = m[2]; }
+              else data[f.key] = String(v).trim();
+            } else data[f.key] = v != null ? String(v).trim() : '';
+          });
+          entries.push({
+            id: r[0] ? String(r[0]) : uid(),
+            sportId: sp.id,
+            date,
+            createdAt: `${date}T12:00`,
+            data,
+            tags: hasTags ? String(r[2 + fields.length] ?? '').split(',').map(x => x.trim()).filter(Boolean) : [],
+            routes: [],
+            photo: r[photoCol] ? String(r[photoCol]) : '',
+          });
+        }
+      }
+    }
+    const fbs = [];
+    if (wb.Sheets[FB_SHEET]) {
+      for (const r of XLSX.utils.sheet_to_json(wb.Sheets[FB_SHEET], { header: 1, raw: true, defval: null }).slice(1)) {
+        if (r[3] != null && String(r[3]).trim()) {
+          fbs.push({ id: uid(), date: toISODate(r[0]) || isoToday(), time: toTime(r[1]), page: String(r[2] ?? ''), title: String(r[3]).trim(), text: String(r[4] ?? '') });
+        }
+      }
+    }
+    if (!confirm(`Daten aus „${file.name}“ laden?\n\n${sports.length} Sportarten, ${entries.length} Einträge${fbs.length ? `, ${fbs.length} Feedback` : ''}.\n\nDie aktuellen Daten auf diesem Gerät werden dadurch ersetzt.`)) return;
+    state.sports = sports;
+    state.entries = entries;
+    saveJSON(LS.sports, state.sports);
+    saveJSON(LS.entries, state.entries);
+    saveJSON(LS.feedback, fbs);
+    localStorage.setItem(LS.init, '1');
+    localStorage.removeItem(LS.dirty);
+    toast('Daten geladen');
+    go('#/');
+    return;
+  }
+
+  alert(`Das ist keine gültige Tourenbericht-Datei (Blatt „${SP_SHEET}“ fehlt).`);
+}
+
+function lastExportText() {
+  const t = +localStorage.getItem(LS.lastExport);
+  if (!t) return 'Noch nie gesichert';
+  const days = Math.floor((Date.now() - t) / 864e5);
+  return `Gesichert: ${fmtDate(t)}, ${hhmm(new Date(t))} Uhr${days >= 1 ? ` (vor ${days} ${days === 1 ? 'Tag' : 'Tagen'})` : ''}`;
+}
+function saveBadge() {
+  const dirty = !!localStorage.getItem(LS.dirty);
+  return dirty
+    ? '<button class="sync s-warn" data-act="openSync" title="Nicht gesichert" aria-label="Nicht gesichert, Daten öffnen">✕</button>'
+    : '<button class="sync s-ok" data-act="openSync" title="Gesichert" aria-label="Gesichert, Daten öffnen">✓</button>';
+}
+function updateSaveBadge() { const b = $('.sync'); if (b) b.outerHTML = saveBadge(); }
+
+// =====================================================================
+// Feedback
+// =====================================================================
+const feedbackList = () => loadJSON(LS.feedback, []);
+function saveFeedback(list) { saveJSON(LS.feedback, list); markDirty(); }
+function pageLabel() {
+  const { parts: p } = route();
+  if (p[0] === 'sport' && p[1]) return `Sportart „${sportById(p[1])?.name || '?'}“`;
+  if (p[0] === 'new-sport') return 'Neue Sportart';
+  if (p[0] === 'entry' && p[1] === 'new') return 'Neuer Eintrag';
+  if (p[0] === 'entry' && p[1]) return `Eintrag „${entryTitle(entryById(p[1]) || {}, sportById(entryById(p[1])?.sportId))}“`;
+  return 'Startseite';
+}
+function viewFeedbackList() {
+  const list = feedbackList().sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
+  return `${header('Feedback', { back: ui.fbFrom?.hash || '#/', fb: false })}
+  <main>
+    <a class="btn add" href="#/fb/new">+ Feedback</a>
+    <div class="list fb-list">
+      ${list.map(f => swipeWrap(`<a class="row fb-row" href="#/fb/${f.id}"><span class="row-name fb-text"><b>${esc(f.title)}</b>
+        <small class="muted">${fmtDate(toTs(f.date))}, ${esc(f.time)} · ${esc(f.page)}</small></span><span class="chev">›</span></a>`, 'fb', `data-id="${f.id}"`)).join('')
+        || '<p class="empty">Noch kein Feedback.</p>'}
+    </div>
+  </main>`;
+}
+function viewFeedbackEdit(id) {
+  const f = id ? feedbackList().find(x => x.id === id) : null;
+  if (id && !f) return notFound();
+  if (!fbForm || fbForm.key !== location.hash) {
+    fbForm = { key: location.hash, id, title: f?.title || '', text: f?.text || '', page: f?.page || ui.fbFrom?.page || 'Startseite' };
+  }
+  const when = f ? `${fmtDate(toTs(f.date))}, ${f.time}` : 'jetzt';
+  return `${header(id ? 'Feedback bearbeiten' : 'Neues Feedback', { back: '#/fb', fb: false })}
+  <main class="form">
+    <p class="muted fb-meta">Seite: <b>${esc(fbForm.page)}</b> · ${esc(when)}</p>
+    <label class="field"><span>Überschrift</span><input data-bind="fb" data-k="title" value="${esc(fbForm.title)}" placeholder="z. B. Skala fehlt"></label>
+    <label class="field"><span>Beschreibung</span><textarea data-bind="fb" data-k="text" rows="6" placeholder="Was ist dir aufgefallen, was wünschst du dir?">${esc(fbForm.text)}</textarea></label>
+    <div class="actions">
+      <button class="btn primary" data-act="saveFb">Speichern</button>
+      <a class="btn" href="#/fb">Abbrechen</a>
+      ${id ? '<button class="btn danger-outline" data-act="delFb">Löschen</button>' : ''}
+    </div>
+  </main>`;
+}
+
+// =====================================================================
+// Fotos & Videos (IndexedDB, Hauptbild pro Eintrag)
+// =====================================================================
+const photoURLs = new Map();
+function getPhotoURL(n) {
+  if (!n) return Promise.resolve(null);
+  if (!photoURLs.has(n)) {
+    photoURLs.set(n, (async () => {
+      const b = await idb.get('photo:' + n);
+      if (!b) { photoURLs.delete(n); return null; }
+      return URL.createObjectURL(b);
+    })());
+  }
+  return photoURLs.get(n);
+}
+function loadPhotos(root = document) {
+  $$('[data-photo]', root).forEach(el => {
+    getPhotoURL(el.dataset.photo).then(u => { if (u) { el.style.backgroundImage = `url("${u}")`; el.classList.add('has-img'); } });
+  });
+}
+function compressImage(file, max = 1600, q = 0.82) {
+  return new Promise((res, rej) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      c.toBlob(b => b ? res(b) : rej(new Error('Bild konnte nicht verarbeitet werden')), 'image/jpeg', q);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('Bild konnte nicht geladen werden')); };
+    img.src = url;
+  });
+}
+
+const galCache = new Map();
+function galList(entryId) {
+  if (!galCache.has(entryId)) {
+    galCache.set(entryId, (async () => (await idb.get('gal:' + entryId)) || [])());
+  }
+  return galCache.get(entryId);
+}
+async function galSave(entryId, list) { galCache.set(entryId, Promise.resolve(list)); await idb.set('gal:' + entryId, list); }
+function forgetMedia(n) {
+  const p = photoURLs.get(n);
+  if (p) p.then(u => u && URL.revokeObjectURL(u));
+  photoURLs.delete(n);
+  idb.del('photo:' + n);
+}
+async function discardGallery(entryId) {
+  const list = await galList(entryId);
+  list.forEach(m => forgetMedia(m.n));
+  galCache.delete(entryId);
+  await idb.del('gal:' + entryId);
+}
+function curTitlePhoto(entryId) {
+  if (form && form.id === entryId) return form.photo || '';
+  return entryById(entryId)?.photo || '';
+}
+function setTitlePhoto(entryId, n) {
+  if (form && form.id === entryId) form.photo = n;
+  const e = entryById(entryId);
+  if (e && e.photo !== n) { e.photo = n; saveEntries(); }
+}
+const isVideoFile = f => /^video\//.test(f.type) || /\.(mov|mp4|m4v|webm|3gp)$/i.test(f.name || '');
+
+async function addMedia(entryId, files) {
+  const list = [...await galList(entryId)];
+  let firstImg = null, failed = 0;
+  for (const file of files) {
+    const vid = isVideoFile(file);
+    try {
+      const blob = vid ? file : await compressImage(file, 1600, 0.82);
+      const ext = vid ? ((file.name || '').split('.').pop() || 'mp4').toLowerCase() : 'jpg';
+      const n = `${entryId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
+      await idb.set('photo:' + n, blob);
+      list.push({ n, kind: vid ? 'video' : 'image', t: Date.now() });
+      if (!vid && !firstImg) firstImg = n;
+    } catch { failed++; }
+  }
+  await galSave(entryId, list);
+  if (firstImg && !curTitlePhoto(entryId)) setTitlePhoto(entryId, firstImg);
+  if (failed) alert(`${failed} Datei(en) konnten nicht gespeichert werden.`);
+}
+
+function galSection(entryId) {
+  afterRender.push(() => fillGallery(entryId));
+  return `<section class="gallery card-flat">
+    <div class="gal-head"><h3>Fotos &amp; Videos</h3><span class="muted" id="galcount"></span></div>
+    <div class="gal-grid" id="gal" data-eid="${esc(entryId)}"></div>
+    <p class="hint gal-hint">Tippe ein Foto an, um es als Hauptbild zu wählen.</p>
+    <div class="photo-btns">
+      <label class="btn">Aufnehmen<input type="file" accept="image/*,video/*" capture="environment" data-bind="media" data-eid="${esc(entryId)}" hidden></label>
+      <label class="btn">Hochladen<input type="file" accept="image/*,video/*" multiple data-bind="media" data-eid="${esc(entryId)}" hidden></label>
+    </div>
+  </section>`;
+}
+async function fillGallery(entryId) {
+  const el = $('#gal');
+  if (!el || el.dataset.eid !== entryId) return;
+  const list = await galList(entryId);
+  const title = curTitlePhoto(entryId);
+  el.innerHTML = list.length ? list.map((m, i) => `<button class="gal-item ${m.n === title ? 'is-title' : ''}" data-act="openMedia" data-eid="${esc(entryId)}" data-i="${i}" aria-label="${m.kind === 'video' ? 'Video' : 'Foto'} ${i + 1} öffnen">
+      ${m.kind === 'video' ? `<video data-vid="${esc(m.n)}" muted playsinline preload="metadata"></video><span class="gal-play">▶</span>` : `<span class="gal-img" data-photo="${esc(m.n)}"></span>`}
+      ${m.n === title ? '<span class="gal-star" title="Hauptbild">★</span>' : ''}
+    </button>`).join('') : '<p class="muted gal-empty">Noch keine Fotos oder Videos.</p>';
+  const c = $('#galcount'); if (c) c.textContent = list.length ? String(list.length) : '';
+  const h = $('.gal-hint'); if (h) h.hidden = !list.some(m => m.kind === 'image');
+  loadPhotos(el);
+  $$('[data-vid]', el).forEach(v => getPhotoURL(v.dataset.vid).then(u => { if (u) v.src = u + '#t=0.1'; }));
+}
+
+let viewer = null;
+async function renderViewer() {
+  let host = $('#viewer');
+  if (!viewer) { if (host) host.remove(); document.body.classList.remove('viewer-open'); return; }
+  const list = await galList(viewer.eid);
+  if (!list.length) { viewer = null; return renderViewer(); }
+  viewer.i = (viewer.i + list.length) % list.length;
+  const m = list[viewer.i];
+  const url = await getPhotoURL(m.n);
+  const isTitle = m.n === curTitlePhoto(viewer.eid);
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'viewer'; host.className = 'viewer';
+    host.setAttribute('role', 'dialog'); host.setAttribute('aria-label', 'Galerie');
+    document.body.appendChild(host);
+  }
+  document.body.classList.add('viewer-open');
+  host.innerHTML = `<div class="viewer-top"><span>${viewer.i + 1} / ${list.length}</span><button class="icon-btn" data-act="closeMedia" aria-label="Schließen">✕</button></div>
+    <div class="viewer-media">
+      ${!url ? '<p class="muted">Datei nicht gefunden.</p>' : m.kind === 'video' ? `<video src="${url}" controls playsinline></video>` : `<img src="${url}" alt="">`}
+      ${list.length > 1 ? '<button class="viewer-nav prev" data-act="navMedia" data-d="-1" aria-label="Vorheriges">‹</button><button class="viewer-nav next" data-act="navMedia" data-d="1" aria-label="Nächstes">›</button>' : ''}
+    </div>
+    <div class="viewer-bar">
+      ${m.kind === 'image' ? (isTitle ? '<span class="viewer-tag">★ Hauptbild</span>' : '<button class="btn primary" data-act="titleMedia">★ Als Hauptbild</button>') : ''}
+      <button class="btn danger-outline" data-act="delMedia">Löschen</button>
+    </div>`;
+}
+
+let swipeX = null;
+document.addEventListener('touchstart', e => { swipeX = viewer && e.touches.length === 1 && !e.target.closest('video') ? e.touches[0].clientX : null; }, { passive: true });
+document.addEventListener('touchend', e => {
+  if (swipeX == null || !viewer) return;
+  const dx = e.changedTouches[0].clientX - swipeX; swipeX = null;
+  if (Math.abs(dx) > 50) { viewer.i += dx < 0 ? 1 : -1; renderViewer(); }
+});
+document.addEventListener('keydown', e => {
+  if (!viewer) return;
+  if (e.key === 'Escape') { viewer = null; renderViewer(); }
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { viewer.i += e.key === 'ArrowRight' ? 1 : -1; renderViewer(); }
+});
+
+// =====================================================================
+// Routing & Kopfzeile
+// =====================================================================
+function route() {
+  const h = location.hash.replace(/^#\/?/, '');
+  const [path, qs] = h.split('?');
+  return { parts: path.split('/').filter(Boolean), q: new URLSearchParams(qs || '') };
+}
+const go = h => { location.hash = h; };
+
+function render() {
+  const app = $('#app');
+  const { parts: p, q } = route();
+  afterRender = [];
+  let html;
+  if (p[0] === 'sport' && p[1]) html = viewSport(p[1]);
+  else if (p[0] === 'new-sport') html = viewNewSport();
+  else if (p[0] === 'entry' && p[1] === 'new') html = viewEntryForm(null, q.get('sport'));
+  else if (p[0] === 'entry' && p[1] && q.get('edit') === '1') html = viewEntryForm(p[1], null);
+  else if (p[0] === 'entry' && p[1]) html = viewEntryDetail(p[1]);
+  else if (p[0] === 'fb' && p[1] === 'new') html = viewFeedbackEdit(null);
+  else if (p[0] === 'fb' && p[1]) html = viewFeedbackEdit(p[1]);
+  else if (p[0] === 'fb') html = viewFeedbackList();
+  else html = viewHome();
+
+  if (p[0] !== 'fb' || !p[1]) fbForm = null;
+  if (p[0] !== 'entry') form = null;
+  if (p[0] !== 'new-sport') sportBuilder = null;
+  openSwipe = null; sw = null;
+
+  app.innerHTML = html + (ui.addPicker ? viewAddPicker() : '') + (ui.sync ? viewSync() : '') + (ui.help ? viewHelp() : '');
+  loadPhotos(app);
+  if (ui.help) afterRender.push(showVersion);
+  afterRender.forEach(fn => fn());
+}
+
+function header(title, { back, right = '', fb = true, rename = '' } = {}) {
+  const h1 = rename && ui.rename === rename
+    ? `<input class="rename-in" data-rename-in="${rename}" value="${esc(title)}" enterkeyhint="done" aria-label="Neuer Name">`
+    : `<h1 ${rename ? `data-rename="${rename}" title="Doppeltippen zum Umbenennen"` : ''}>${esc(title)}</h1>`;
+  if (rename && ui.rename === rename) afterRender.push(() => { const i = $('.rename-in'); if (i) { i.focus(); i.select(); } });
+  return `<header class="top">
+    ${back ? `<a class="icon-btn" href="${back}" aria-label="Zurück">‹</a>` : ''}
+    ${h1}${right}
+    <span class="hbtns"><button class="hbtn help-btn" data-act="openHelp" title="Helpcenter" aria-label="Helpcenter zu dieser Seite"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v6.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="16.8" r="1.3" fill="currentColor"/></svg></button>${fb ? '<button class="hbtn fb-btn" data-act="openFb" title="Feedback" aria-label="Feedback geben"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v11H9l-4 4v-4H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>' : ''}${saveBadge()}</span>
+  </header>`;
+}
+
+const thumb = (photo, letter) => `<span class="thumb" ${photo ? `data-photo="${esc(photo)}"` : ''}><span>${esc((letter || '?').toUpperCase())}</span></span>`;
+const swipeWrap = (inner, kind, attrs = '', label = 'Löschen') =>
+  `<div class="swipe" data-kind="${kind}" ${attrs}><button class="swipe-del" data-act="swipeDel" tabindex="-1">${label}</button>${inner}</div>`;
+const notFound = () => `${header('Nicht gefunden', { back: '#/' })}<main><p class="empty">Dieser Eintrag existiert nicht mehr.</p></main>`;
+
+// =====================================================================
+// Startseite
+// =====================================================================
+function entryRowHTML(e, showSportTag = true) {
+  const sp = sportById(e.sportId);
+  const title = entryTitle(e, sp);
+  const right = entrySummaryRight(e, sp);
+  const tags = [
+    ...(showSportTag && sp ? [`<small class="tag accent">${esc(sp.name)}</small>`] : []),
+    ...(e.tags || []).map(t => `<small class="tag">${esc(t)}</small>`),
+  ].join('');
+  return swipeWrap(
+    `<a class="row" href="#/entry/${esc(e.id)}">
+      ${thumb(e.photo, sp?.name?.[0] || title[0])}
+      <span class="row-name"><span>${esc(title)}</span>${tags}<span class="row-sub">${fmtDateISO(e.date)}${e.data?.partner ? ` · ${esc(e.data.partner)}` : ''}</span></span>
+      ${right ? `<span class="row-right">${esc(right)}</span>` : ''}
+      <span class="chev">›</span>
+    </a>`,
+    'entry',
+    `data-id="${esc(e.id)}"`
+  );
+}
+
+function homeSportsHTML() {
+  const q = ui.homeSportSearch.trim().toLowerCase();
+  const list = state.sports.filter(s => s.name.toLowerCase().includes(q));
+  if (!list.length) return `<p class="empty">${state.sports.length ? 'Keine Sportart gefunden.' : 'Noch keine Sportarten.'}</p>`;
+  return list.map(sp => {
+    const cnt = state.entries.filter(e => e.sportId === sp.id).length;
+    const sc = activeScale(sp);
+    const scLabel = sc ? (SCALES.FAMILIES[sp.scaleFamily]?.scales.find(x => x.key === sc)?.short || '') : '';
+    return swipeWrap(
+      `<a class="row" href="#/sport/${esc(sp.id)}">
+        ${thumb('', sp.name[0])}
+        <span class="row-name"><span>${esc(sp.name)}</span>${scLabel ? `<small class="tag">${esc(scLabel)}</small>` : ''}</span>
+        <span class="row-right">${cnt} ${cnt === 1 ? 'Eintrag' : 'Einträge'}</span>
+        <span class="chev">›</span>
+      </a>`,
+      'sport',
+      `data-id="${esc(sp.id)}"`
+    );
+  }).join('');
+}
+
+function viewHome() {
+  const sorted = [...state.entries].sort(sortEntriesDesc);
+  const previewCount = 3;
+  const visible = ui.recentExpanded ? sorted : sorted.slice(0, previewCount);
+  const more = sorted.length - previewCount;
+  return `${header('Tourenbuch')}
+  <main>
+    <button class="btn primary top-cta" data-act="openAddPicker">Tour hinzufügen</button>
+
+    <section>
+      <h2>Letzte Einträge</h2>
+      ${visible.length ? visible.map(e => entryRowHTML(e, true)).join('') : '<p class="empty">Noch keine Einträge.</p>'}
+      ${more > 0 ? `<button class="btn subtle" data-act="toggleRecent">${ui.recentExpanded ? 'Weniger anzeigen' : `Alle ${sorted.length} Einträge anzeigen`}</button>` : ''}
+    </section>
+
+    <section>
+      <h2>Sportarten</h2>
+      ${state.sports.length > 8 ? `<input class="search" type="search" placeholder="Sportart suchen…" data-bind="homeSportSearch" value="${esc(ui.homeSportSearch)}">` : ''}
+      <div id="sportlist">${homeSportsHTML()}</div>
+      <a class="btn add" href="#/new-sport">+ Sportart</a>
+    </section>
+  </main>`;
+}
+
+function viewAddPicker() {
+  return `<div class="backdrop" data-act="closeAddPicker"></div>
+  <div class="sheet" role="dialog" aria-label="Sportart wählen">
+    <div class="sheet-head"><h3>Tour hinzufügen</h3><button class="icon-btn" data-act="closeAddPicker" aria-label="Schließen">✕</button></div>
+    <div class="sheet-list">
+      ${state.sports.map(sp => `<button class="row" data-act="pickSport" data-id="${esc(sp.id)}">
+        ${thumb('', sp.name[0])}
+        <span class="row-name">${esc(sp.name)}</span>
+        <span class="chev">›</span>
+      </button>`).join('')}
+    </div>
+    <a class="btn add" href="#/new-sport" data-act="closeAddPicker">+ Neue Sportart</a>
+  </div>`;
+}
+
+// =====================================================================
+// Sportart-Seite (Highlights, Skalenwahl, Filter, Diagramm, Liste)
+// =====================================================================
+function sportHighlightsHTML(sport, list) {
+  const tile = (label, val, sub = '') => `<div class="hl"><span class="hl-label">${esc(label)}</span><b class="hl-val">${esc(val)}</b>${sub ? `<small class="muted">${esc(sub)}</small>` : ''}</div>`;
+  const tiles = [];
+  if (sport.kind === 'routes') {
+    const sc = activeScale(sport);
+    const totalRoutes = list.reduce((a, e) => a + (e.routes || []).length, 0);
+    const bestAll = hardestRouteOf(list, sport);
+    tiles.push(tile('Schwerste Route', bestAll ? bestAll.grade : '–', bestAll ? `${bestAll.route.name || entryTitle(bestAll.entry, sport)} · ${fmtDateISO(bestAll.entry.date)}` : ''));
+    if (sport.id === 'klettern') {
+      const bestOs = hardestRouteOf(list, sport, [], ['Onsight']);
+      const bestRp = hardestRouteOf(list, sport, [], ['Rotpunkt']);
+      const bestTrad = hardestRouteOf(list, sport, ['Trad'], []);
+      const bestAlp = hardestRouteOf(list, sport, ['Alpin'], []);
+      if (bestOs) tiles.push(tile('Bester Onsight', bestOs.grade, `${bestOs.route.name || entryTitle(bestOs.entry, sport)} · ${fmtDateISO(bestOs.entry.date)}`));
+      else if (bestRp) tiles.push(tile('Bester Rotpunkt', bestRp.grade, `${bestRp.route.name || entryTitle(bestRp.entry, sport)} · ${fmtDateISO(bestRp.entry.date)}`));
+      if (bestTrad) tiles.push(tile('Schwerste Trad', bestTrad.grade, `${bestTrad.route.name || entryTitle(bestTrad.entry, sport)} · ${fmtDateISO(bestTrad.entry.date)}`));
+      if (bestAlp) tiles.push(tile('Schwerste Alpin', bestAlp.grade, `${bestAlp.route.name || entryTitle(bestAlp.entry, sport)} · ${fmtDateISO(bestAlp.entry.date)}`));
+    }
+    tiles.push(tile('Routen', String(totalRoutes), `${list.length} ${list.length === 1 ? 'Session' : 'Sessions'}`));
+    return `<div class="highlights">${tiles.join('')}</div>`;
+  }
+
+  // Touren-Sportarten + eigene Sportarten
+  const hasGradeField = sportHasChart(sport);
+  if (hasGradeField) {
+    const gf = (sport.fields || []).find(f => f.type === 'grade');
+    const sc = activeScale(sport);
+    let best = null;
+    for (const e of list) {
+      const raw = e.data?.[gf.key];
+      if (!raw) continue;
+      const idx = SCALES.indexOf(raw, e.data?.[`${gf.key}_scale`] || sc);
+      if (idx != null && (!best || idx > best.idx)) best = { idx, grade: SCALES.convert(raw, e.data?.[`${gf.key}_scale`] || sc, sc), e };
+    }
+    tiles.push(tile('Schwerste Tour', best ? best.grade : '–', best ? `${entryTitle(best.e, sport)} · ${fmtDateISO(best.e.date)}` : ''));
+  }
+
+  let maxH = null, sumHm = 0, hmCount = 0;
+  for (const e of list) {
+    const h = parseNum(e.data?.hoehe);
+    if (h != null && (!maxH || h > maxH.h)) maxH = { h, e };
+    const hm = parseNum(e.data?.hm);
+    if (hm != null) { sumHm += hm; hmCount++; }
+  }
+  tiles.push(tile('Touren', String(list.length), list.length ? `zuletzt ${fmtDateISO(list[0].date)}` : ''));
+  if (maxH) tiles.push(tile('Höchster Gipfel', `${fmtNum(maxH.h)} m`, entryTitle(maxH.e, sport)));
+  if (hmCount) tiles.push(tile('Höhenmeter', `${fmtNum(sumHm)} hm`, `${hmCount} ${hmCount === 1 ? 'Tour' : 'Touren'} mit Angabe`));
+  return `<div class="highlights">${tiles.join('')}</div>`;
+}
+
+function sportHasChart(sport) {
+  if (!sport) return false;
+  if (sport.showChart && sport.scaleFamily) return true;
+  return !!(sport.scaleFamily && (sport.fields || []).some(f => f.type === 'grade'));
+}
+
+function viewSport(sportId) {
+  const sp = sportById(sportId);
+  if (!sp) return notFound();
+  if (ui.activeSportId !== sportId) {
+    ui.activeSportId = sportId;
+    ui.filterTags = [];
+    ui.filterStyles = [];
+    ui.sportSearch = '';
+  }
+  const all = entriesOfSport(sportId);
+  const q = ui.sportSearch.trim().toLowerCase();
+  const filteredList = all.filter(e => {
+    if (ui.filterTags.length && !(e.tags || []).some(t => ui.filterTags.includes(t))) return false;
+    if (ui.filterStyles.length && sp.kind === 'routes' && !(e.routes || []).some(r => ui.filterStyles.includes(r.style || ''))) return false;
+    if (q) {
+      const txt = [entryTitle(e, sp), e.data?.land, e.data?.partner, e.data?.bemerkung, ...(e.routes || []).map(r => r.name)].join(' ').toLowerCase();
+      if (!txt.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const fam = sp.scaleFamily ? SCALES.FAMILIES[sp.scaleFamily] : null;
+  const sc = activeScale(sp);
+  const hasChart = sportHasChart(sp);
+  const allTags = [...new Set([...(sp.tags || []), ...all.flatMap(e => e.tags || [])])];
+  const allStyles = sp.styles || [];
+
+  if (hasChart) afterRender.push(() => drawSportChart(sp, all));
+
+  return `${header(sp.name, { back: '#/', rename: `sport:${sp.id}` })}
+  <main>
+    <a class="btn primary top-cta" href="#/entry/new?sport=${esc(sp.id)}">+ Eintrag</a>
+
+    ${sportHighlightsHTML(sp, all)}
+
+    ${hasChart ? `<section class="charts">
+      ${fam && fam.scales.length > 1 ? `
+        <div class="filter-label">Schwierigkeitsskala</div>
+        <div class="seg-switch" role="group" aria-label="Schwierigkeitsskala">
+          ${fam.scales.map(s => `<button class="${sc === s.key ? 'on' : ''}" data-act="setScale" data-sp="${esc(sp.id)}" data-sc="${esc(s.key)}">${esc(s.short)}</button>`).join('')}
+        </div>` : ''}
+
+      ${allTags.length ? `
+        <div class="filter-label">Disziplin</div>
+        <div class="ranges" role="group" aria-label="Disziplin filtern">
+          <button class="chip ${!ui.filterTags.length ? 'on' : ''}" data-act="filterTag" data-v="">Alle</button>
+          ${allTags.map(t => `<button class="chip ${ui.filterTags.includes(t) ? 'on' : ''}" data-act="filterTag" data-v="${esc(t)}">${esc(t)}</button>`).join('')}
+        </div>` : ''}
+
+      ${allStyles.length ? `
+        <div class="filter-label">Begehungsart</div>
+        <div class="ranges" role="group" aria-label="Begehungsart filtern">
+          <button class="chip ${!ui.filterStyles.length ? 'on' : ''}" data-act="filterStyle" data-v="">Alle</button>
+          ${allStyles.map(st => `<button class="chip ${ui.filterStyles.includes(st) ? 'on' : ''}" data-act="filterStyle" data-v="${esc(st)}">${esc(st)}</button>`).join('')}
+        </div>` : ''}
+
+      <div class="ranges time" role="group" aria-label="Zeitraum">
+        ${[['3m', '3 Monate'], ['6m', '6 Monate'], ['1y', '1 Jahr'], ['2y', '2 Jahre'], ['all', 'Gesamt']]
+          .map(([k, l]) => `<button class="chip ${ui.range === k ? 'on' : ''}" data-act="range" data-r="${k}">${l}</button>`).join('')}
+      </div>
+
+      <div class="chart" id="chart1"></div>
+    </section>` : ''}
+
+    <section>
+      <h2>Einträge (${filteredList.length})</h2>
+      ${all.length > 6 ? `<input class="search" type="search" placeholder="Suchen…" data-bind="sportSearch" value="${esc(ui.sportSearch)}">` : ''}
+      <div id="entrylist">
+        ${filteredList.length ? filteredList.map(e => entryRowHTML(e, false)).join('') : `<p class="empty">${all.length ? 'Keine Treffer für diese Auswahl.' : 'Noch keine Einträge.'}</p>`}
+      </div>
+    </section>
+  </main>`;
+}
+
+// =====================================================================
+// Schwierigkeits-Diagramm (SVG)
+// =====================================================================
+function rangeFromTs(entries, sp) {
+  const now = Date.now();
+  const months = { '3m': 3, '6m': 6, '1y': 12, '2y': 24 }[ui.range];
+  if (months) { const d = new Date(); d.setMonth(d.getMonth() - months); return d.getTime(); }
+  const ts = entries.map(e => toTs(e.date));
+  return Math.min(toTs(sp.created || isoToday()), ...ts, now - 864e5);
+}
+
+function drawSportChart(sp, entries) {
+  const el = $('#chart1');
+  if (!el) return;
+  const sc = activeScale(sp);
+  const fam = SCALES.FAMILIES[sp.scaleFamily];
+  if (!fam) { el.innerHTML = ''; return; }
+  const scLabel = fam.scales.find(s => s.key === sc)?.label || sc;
+  const legend = `<div class="legend"><span><i class="sw s1"></i>Schwerste Route</span><span><i class="sw s2"></i>Weitere Routen</span></div>`;
+  const head = `<div class="chart-head"><h3>Schwierigkeitsverlauf (${esc(scLabel)})</h3>${legend}</div>`;
+
+  const from = rangeFromTs(entries, sp), to = Date.now();
+  const pts = [];
+  if (sp.kind === 'routes') {
+    for (const e of entries) {
+      const t = toTs(e.date);
+      if (t < from || t > to) continue;
+      for (const r of matchingRoutes(e, sp, ui.filterTags, ui.filterStyles)) {
+        const idx = routeIndex(r, sp);
+        if (idx == null) continue;
+        pts.push({ t, idx, grade: routeDisplayGrade(r, sc), name: r.name || entryTitle(e, sp), style: r.style || '', entry: e });
+      }
+    }
+  } else {
+    const gf = (sp.fields || []).find(f => f.type === 'grade');
+    if (gf) {
+      for (const e of entries) {
+        const t = toTs(e.date);
+        if (t < from || t > to) continue;
+        const raw = e.data?.[gf.key];
+        if (!raw) continue;
+        const src = e.data?.[`${gf.key}_scale`] || sc;
+        const idx = SCALES.indexOf(raw, src);
+        if (idx == null) continue;
+        pts.push({ t, idx, grade: SCALES.convert(raw, src, sc), name: entryTitle(e, sp), style: '', entry: e });
+      }
+    }
+  }
+
+  if (!pts.length) {
+    el.innerHTML = `${head}<div class="chart-empty">Keine bewerteten Einträge in dieser Auswahl</div>`;
+    return;
+  }
+
+  // Pro Datum das Maximum für die Hauptlinie bilden
+  const byDay = new Map();
+  for (const p of pts) {
+    const arr = byDay.get(p.t) || [];
+    arr.push(p);
+    byDay.set(p.t, arr);
+  }
+  const dayTimes = [...byDay.keys()].sort((a, b) => a - b);
+  const maxPts = dayTimes.map(t => {
+    const arr = byDay.get(t);
+    return arr.reduce((a, b) => (b.idx > a.idx ? b : a));
+  });
+
+  const minIdx = Math.max(0, Math.min(...pts.map(p => p.idx)) - 2);
+  const maxIdx = Math.min(fam.ladder.length - 1, Math.max(...pts.map(p => p.idx)) + 2);
+  const span = Math.max(2, maxIdx - minIdx);
+
+  const W = Math.max(280, el.clientWidth), H = 220, m = { l: 54, r: 14, t: 16, b: 26 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const x = t => m.l + (to === from ? iw / 2 : (t - from) / (to - from) * iw);
+  const y = idx => m.t + ih - ((idx - minIdx) / span) * ih;
+
+  // Saubere Y-Ticks (ohne doppelte Labels)
+  const tickCount = 5;
+  const ticks = [];
+  let lastLbl = '';
+  for (let i = 0; i <= tickCount; i++) {
+    const idx = Math.round(minIdx + (span * i) / tickCount);
+    const lbl = SCALES.labelAt(idx, sc);
+    if (lbl && lbl !== lastLbl && !ticks.some(tk => Math.abs(tk.y - y(idx)) < 16)) {
+      ticks.push({ idx, lbl, y: y(idx) });
+      lastLbl = lbl;
+    }
+  }
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Schwierigkeitsverlauf">`;
+  for (const tk of ticks) {
+    svg += `<line class="grid" x1="${m.l}" x2="${W - m.r}" y1="${tk.y.toFixed(1)}" y2="${tk.y.toFixed(1)}"/><text class="tick" x="${m.l - 6}" y="${(tk.y + 4).toFixed(1)}" text-anchor="end">${esc(tk.lbl)}</text>`;
+  }
+  const nX = W < 420 ? 3 : 5;
+  for (let i = 0; i < nX; i++) {
+    const t = from + (to - from) * (i / (nX - 1));
+    svg += `<text class="tick" x="${x(t).toFixed(1)}" y="${H - 6}" text-anchor="${i === 0 ? 'start' : i === nX - 1 ? 'end' : 'middle'}">${fmtDateShort(t)}</text>`;
+  }
+
+  // Alle Routenpunkte (sekundär)
+  for (const p of pts) {
+    svg += `<circle class="dot s2" cx="${x(p.t).toFixed(1)}" cy="${y(p.idx).toFixed(1)}" r="3.5"/>`;
+  }
+  // Max-Linie
+  if (maxPts.length) {
+    const d = maxPts.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.t).toFixed(1)},${y(p.idx).toFixed(1)}`).join('');
+    svg += `<path class="line s1" d="${d}"/>`;
+    for (const p of maxPts) {
+      svg += `<circle class="dot s1" cx="${x(p.t).toFixed(1)}" cy="${y(p.idx).toFixed(1)}" r="4.5"/>`;
+    }
+  }
+  svg += `<line class="cross" x1="0" x2="0" y1="${m.t}" y2="${m.t + ih}" visibility="hidden"/>`;
+  svg += `<rect class="hit" x="${m.l - 10}" y="0" width="${iw + 20}" height="${H}"/></svg>`;
+  el.innerHTML = `${head}<div class="plot">${svg}<div class="tip" hidden></div></div>`;
+
+  const plot = $('.plot', el), tip = $('.tip', plot), cross = $('.cross', plot), hit = $('.hit', plot), svgEl = $('svg', plot);
+  const show = ev => {
+    const r = svgEl.getBoundingClientRect();
+    const px = (ev.clientX - r.left) * (W / r.width);
+    let best = dayTimes[0];
+    for (const t of dayTimes) if (Math.abs(x(t) - px) < Math.abs(x(best) - px)) best = t;
+    const X = x(best);
+    cross.setAttribute('x1', X); cross.setAttribute('x2', X); cross.setAttribute('visibility', 'visible');
+    const dayRoutes = byDay.get(best).slice().sort((a, b) => b.idx - a.idx);
+    const topRoute = dayRoutes[0];
+    tip.dataset.act = 'openEntry';
+    tip.dataset.id = topRoute.entry.id;
+    tip.classList.add('tappable');
+    const lines = dayRoutes.slice(0, 3).map(p =>
+      `<div><b>${esc(p.grade)}</b> · ${esc(p.name)}${p.style ? ` <span class="muted">(${esc(p.style)})</span>` : ''}</div>`
+    ).join('') + (dayRoutes.length > 3 ? `<div class="muted">+ ${dayRoutes.length - 3} weitere</div>` : '');
+    tip.innerHTML = `<div class="tip-date">${fmtDate(best)} · ${esc(entryTitle(topRoute.entry, sp))}<span class="chev">›</span></div>${lines}`;
+    tip.hidden = false;
+    const left = X / W * r.width;
+    tip.style.left = `${Math.min(Math.max(left, 105), r.width - 105)}px`;
+  };
+  hit.addEventListener('pointerdown', show);
+  hit.addEventListener('pointermove', ev => { if (ev.pointerType === 'mouse' || ev.buttons) show(ev); });
+}
+
+document.addEventListener('pointerdown', e => {
+  if (e.target.closest?.('.plot .hit, .plot .tip')) return;
+  $$('.plot .tip').forEach(t => { t.hidden = true; });
+  $$('.plot .cross').forEach(c => c.setAttribute('visibility', 'hidden'));
+});
+
+// =====================================================================
+// Eintrag ansehen & schnell erfassen/bearbeiten
+// =====================================================================
+function viewEntryDetail(entryId) {
+  const e = entryById(entryId);
+  if (!e) return notFound();
+  const sp = sportById(e.sportId);
+  if (!sp) return notFound();
+  const sc = activeScale(sp);
+  const d = e.data || {};
+  const title = entryTitle(e, sp);
+
+  const infoItems = [
+    `<div class="kv"><span class="kv-l">Datum</span><span class="kv-v">${fmtDateISO(e.date)}</span></div>`,
+    ...(sp.fields || []).map(f => {
+      let v = d[f.key];
+      if (v == null || v === '') return '';
+      if (f.type === 'number') v = `${fmtNum(v)}${f.unit ? ' ' + f.unit : ''}`;
+      if (f.type === 'grade') v = SCALES.convert(v, d[`${f.key}_scale`] || sc, sc);
+      return `<div class="kv ${f.type === 'textarea' ? 'full' : ''}"><span class="kv-l">${esc(f.label)}</span><span class="kv-v">${esc(v)}</span></div>`;
+    }).filter(Boolean),
+  ];
+
+  return `${header(title, { back: `#/sport/${esc(sp.id)}` })}
+  <main>
+    ${e.photo ? `<div class="photo-lg tappable" data-photo="${esc(e.photo)}" data-act="openTitle" data-eid="${esc(e.id)}" aria-label="Galerie öffnen"></div>` : ''}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+      <div>
+        <span class="pill" style="margin:0;">${esc(sp.name)}</span>
+        ${(e.tags || []).map(t => `<span class="tag" style="margin-left:4px;">${esc(t)}</span>`).join('')}
+      </div>
+      <a class="btn small" href="#/entry/${esc(e.id)}?edit=1">Bearbeiten</a>
+    </div>
+
+    <div class="card-flat">
+      <div class="kv-grid">${infoItems.join('')}</div>
+    </div>
+
+    ${sp.kind === 'routes' ? `<section>
+      <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${(e.routes || []).length})</h2>
+      <div class="routes-view-list">
+        ${(e.routes || []).length ? e.routes.map(r => {
+          const gr = routeDisplayGrade(r, sc);
+          return `<div class="route-view">
+            <span class="rv-grade">${esc(gr || '–')}</span>
+            <span class="rv-name">${esc(r.name || 'Ohne Namen')}</span>
+            ${r.style ? `<span class="tag">${esc(r.style)}</span>` : '<span></span>'}
+          </div>`;
+        }).join('') : '<p class="empty">Keine Routen eingetragen.</p>'}
+      </div>
+    </section>` : ''}
+
+    ${galSection(e.id)}
+  </main>`;
+}
+
+function initForm(existing, sportId) {
+  const sp = sportById(existing ? existing.sportId : sportId) || state.sports[0];
+  const sc = activeScale(sp);
+  if (existing) {
+    return {
+      key: location.hash,
+      isNew: false,
+      id: existing.id,
+      sportId: sp.id,
+      date: existing.date || isoToday(),
+      tags: [...(existing.tags || [])],
+      data: structuredClone(existing.data || {}),
+      routes: structuredClone(existing.routes || []),
+      photo: existing.photo || '',
+    };
+  }
+  const routes = sp.kind === 'routes' ? [{ grade: '', scale: sc, name: '', style: '' }] : [];
+  return {
+    key: location.hash,
+    isNew: true,
+    id: uid(),
+    sportId: sp.id,
+    date: isoToday(),
+    tags: [],
+    data: {},
+    routes,
+    photo: '',
+  };
+}
+
+function gradeSelectHTML(route, idx, sp) {
+  const sc = route.scale || activeScale(sp);
+  const opts = SCALES.gradeOptions(sc);
+  const curVal = route.grade || '';
+  const hasCur = curVal && opts.includes(curVal);
+  return `<select class="r-grade" data-bind="rGrade" data-i="${idx}" data-sc="${esc(sc)}" aria-label="Schwierigkeitsgrad">
+    <option value="">Grad</option>
+    ${!hasCur && curVal ? `<option value="${esc(curVal)}" selected>${esc(curVal)}</option>` : ''}
+    ${opts.map(g => `<option value="${esc(g)}" ${g === curVal ? 'selected' : ''}>${esc(g)}</option>`).join('')}
+  </select>`;
+}
+
+function routeRowEditHTML(r, idx, sp) {
+  const styles = sp.styles || [];
+  const row = `<div class="route-row" data-i="${idx}">
+    ${gradeSelectHTML(r, idx, sp)}
+    <input class="r-name" data-bind="rName" data-i="${idx}" value="${esc(r.name || '')}" placeholder="Routenname">
+    <select class="r-style" data-bind="rStyle" data-i="${idx}" aria-label="Begehungsart">
+      <option value="">Art</option>
+      ${styles.map(st => `<option value="${esc(st)}" ${st === r.style ? 'selected' : ''}>${esc(st)}</option>`).join('')}
+    </select>
+  </div>`;
+  return swipeWrap(row, 'route', `data-i="${idx}"`);
+}
+
+function fieldInputHTML(f, d, sp) {
+  const val = d[f.key];
+  if (f.type === 'textarea') {
+    return `<label class="field"><span>${esc(f.label)}</span>
+      <textarea rows="3" data-bind="fVal" data-k="${esc(f.key)}" placeholder="${esc(f.placeholder || '')}">${esc(val ?? '')}</textarea></label>`;
+  }
+  if (f.type === 'number') {
+    return `<label class="field"><span>${esc(f.label)}</span>
+      <div class="num-unit"><input inputmode="decimal" autocomplete="off" data-bind="fNum" data-k="${esc(f.key)}" value="${esc(val != null ? fmtNum(val) : '')}" placeholder="${esc(f.placeholder || '')}">${f.unit ? `<span class="unit">${esc(f.unit)}</span>` : ''}</div></label>`;
+  }
+  if (f.type === 'chips') {
+    const opts = f.options || [];
+    return `<div class="field"><span>${esc(f.label)}</span>
+      <div class="ranges" style="margin-bottom:0;">
+        ${opts.map(o => `<button type="button" class="chip ${String(val ?? '') === o ? 'on' : ''}" data-act="setChipField" data-k="${esc(f.key)}" data-v="${esc(o)}">${esc(o)}</button>`).join('')}
+      </div></div>`;
+  }
+  if (f.type === 'grade') {
+    const sc = d[`${f.key}_scale`] || activeScale(sp);
+    const opts = SCALES.gradeOptions(sc);
+    return `<label class="field"><span>${esc(f.label)}</span>
+      <select data-bind="fGrade" data-k="${esc(f.key)}" data-sc="${esc(sc)}">
+        <option value="">–</option>
+        ${opts.map(g => `<option value="${esc(g)}" ${g === val ? 'selected' : ''}>${esc(g)}</option>`).join('')}
+      </select></label>`;
+  }
+  return `<label class="field"><span>${esc(f.label)}</span>
+    <input type="text" data-bind="fVal" data-k="${esc(f.key)}" value="${esc(val ?? '')}" placeholder="${esc(f.placeholder || '')}"></label>`;
+}
+
+function viewEntryForm(entryId, sportIdParam) {
+  const existing = entryId ? entryById(entryId) : null;
+  if (entryId && !existing) return notFound();
+  if (!form || form.key !== location.hash) form = initForm(existing, sportIdParam);
+  const sp = sportById(form.sportId);
+  if (!sp) return notFound();
+
+  const sc = activeScale(sp);
+  const fam = sp.scaleFamily ? SCALES.FAMILIES[sp.scaleFamily] : null;
+  const scShort = fam?.scales.find(s => s.key === sc)?.short || '';
+  const availableTags = (sp.tags || []).filter(t => !form.tags.includes(t));
+  const showTagEditor = sp.kind === 'routes' || (sp.tags || []).length > 0;
+  const backHref = existing ? `#/entry/${esc(existing.id)}` : `#/sport/${esc(sp.id)}`;
+
+  return `${header(existing ? `${sp.name} bearbeiten` : sp.name, { back: backHref })}
+  <main>
+    <p class="pill">${existing ? 'Bearbeiten' : 'Neue Tour'}</p>
+
+    <div class="card-flat">
+      <label class="field"><span>Datum</span>
+        <input type="date" data-bind="formDate" value="${esc(form.date)}">
+      </label>
+
+      ${showTagEditor ? `<div class="tag-section">
+        <span>Disziplin-Tags</span>
+        <div class="tag-box" id="tagbox">
+          ${form.tags.length ? form.tags.map(t => `<span class="tag-chip">${esc(t)}<button type="button" class="tag-x" data-act="remTag" data-t="${esc(t)}" aria-label="${esc(t)} entfernen">×</button></span>`).join('')
+            : '<span class="muted" style="font-size:14px;">Keine Tags ausgewählt</span>'}
+        </div>
+        <div class="tag-add">
+          ${availableTags.map(t => `<button type="button" class="chip" data-act="addTag" data-t="${esc(t)}">+ ${esc(t)}</button>`).join('')}
+        </div>
+        <div class="tag-custom">
+          <input type="text" placeholder="Eigenes Tag…" data-bind="customTagText" value="${esc(ui.customTagText)}">
+          <button type="button" class="btn small" data-act="addCustomTag">Hinzufügen</button>
+        </div>
+      </div>` : ''}
+
+      ${(sp.fields || []).map(f => fieldInputHTML(f, form.data, sp)).join('')}
+    </div>
+
+    ${sp.kind === 'routes' ? `<section>
+      <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${scShort})</h2>
+      <div class="routes-head"><span>Grad</span><span>Name</span><span>Art</span></div>
+      <div id="routeslist">
+        ${form.routes.map((r, i) => routeRowEditHTML(r, i, sp)).join('') || '<p class="empty">Noch keine Route.</p>'}
+      </div>
+      <button type="button" class="btn add" data-act="addRoute">+ Route</button>
+    </section>` : ''}
+
+    ${galSection(form.id)}
+
+    <div class="actions">
+      <button type="button" class="btn primary" data-act="saveEntry">Speichern</button>
+      <button type="button" class="btn" data-act="cancelEntry">Abbrechen</button>
+      ${existing ? `<button type="button" class="btn danger-outline" data-act="delEntry" data-id="${esc(existing.id)}">Löschen</button>` : ''}
+    </div>
+  </main>`;
+}
+
+// =====================================================================
+// Neue Sportart mit frei zusammenklickbaren Feldern
+// =====================================================================
+function initSportBuilder() {
+  return {
+    key: location.hash,
+    name: '',
+    withDifficulty: false,
+    scaleFamily: 'rope',
+    fields: [
+      { key: 'berg', label: 'Berg / Route', type: 'text', unit: '', options: '' },
+      { key: 'land', label: 'Land', type: 'text', unit: '', options: '' },
+      { key: 'hm', label: 'Höhenmeter', type: 'number', unit: 'hm', options: '' },
+      { key: 'bemerkung', label: 'Bemerkung', type: 'textarea', unit: '', options: '' },
+    ],
+  };
+}
+
+function viewNewSport() {
+  if (!sportBuilder || sportBuilder.key !== location.hash) sportBuilder = initSportBuilder();
+  const b = sportBuilder;
+  return `${header('Neue Sportart', { back: '#/' })}
+  <main>
+    <div class="card-flat">
+      <label class="field"><span>Name der Sportart</span>
+        <input type="text" data-bind="sbName" value="${esc(b.name)}" placeholder="z. B. Klettersteig, Trailrunning">
+      </label>
+      <label class="check-inline">
+        <input type="checkbox" data-bind="sbDiff" ${b.withDifficulty ? 'checked' : ''}>
+        <span>Schwierigkeitsgrad &amp; Diagramm aktivieren</span>
+      </label>
+      ${b.withDifficulty ? `<label class="field"><span>Schwierigkeitsskala</span>
+        <select data-bind="sbFamily">
+          <option value="rope" ${b.scaleFamily === 'rope' ? 'selected' : ''}>Seilklettern (UIAA / Franz. / YDS / Norw. / Brit.)</option>
+          <option value="boulder" ${b.scaleFamily === 'boulder' ? 'selected' : ''}>Bouldern (Fontainebleau / V-Skala)</option>
+          <option value="ice" ${b.scaleFamily === 'ice' ? 'selected' : ''}>Eisklettern (WI-Skala)</option>
+        </select>
+      </label>` : ''}
+    </div>
+
+    <section>
+      <h2>Eigene Felder</h2>
+      <div id="builderfields">
+        ${b.fields.map((f, i) => `<div class="builder-card" data-i="${i}">
+          <div class="builder-top">
+            <input type="text" placeholder="Feldname" data-bind="sbFLabel" data-i="${i}" value="${esc(f.label)}">
+            <select data-bind="sbFType" data-i="${i}">
+              <option value="text" ${f.type === 'text' ? 'selected' : ''}>Text</option>
+              <option value="number" ${f.type === 'number' ? 'selected' : ''}>Zahl</option>
+              <option value="chips" ${f.type === 'chips' ? 'selected' : ''}>Auswahl-Chips</option>
+              <option value="textarea" ${f.type === 'textarea' ? 'selected' : ''}>Mehrzeilig</option>
+            </select>
+          </div>
+          <div class="builder-extra">
+            ${f.type === 'number' ? `<input type="text" placeholder="Einheit (z. B. hm, km, m)" data-bind="sbFUnit" data-i="${i}" value="${esc(f.unit || '')}">` : ''}
+            ${f.type === 'chips' ? `<input type="text" placeholder="Werte mit Komma (z. B. A, B, C)" data-bind="sbFOpts" data-i="${i}" value="${esc(f.options || '')}">` : ''}
+            <button type="button" class="btn small danger-outline" data-act="sbRemField" data-i="${i}" style="margin-left:auto;">Entfernen</button>
+          </div>
+        </div>`).join('')}
+      </div>
+      <button type="button" class="btn add" data-act="sbAddField">+ Feld</button>
+    </section>
+
+    <div class="actions">
+      <button type="button" class="btn primary" data-act="sbSave">Sportart anlegen</button>
+      <a class="btn" href="#/">Abbrechen</a>
+    </div>
+  </main>`;
+}
+
+// =====================================================================
+// Sync & Helpcenter
+// =====================================================================
+function viewSync() {
+  const dirty = !!localStorage.getItem(LS.dirty);
+  return `<div class="backdrop" data-act="closeSync"></div>
+  <div class="sheet" role="dialog" aria-label="Daten">
+    <div class="sheet-head"><h3>Daten</h3><button class="icon-btn" data-act="closeSync" aria-label="Schließen">✕</button></div>
+    <p class="muted sheet-note">${lastExportText()}${dirty ? '<br><b class="warn">Nicht gesichert</b>' : ''}</p>
+    <button class="btn primary" data-act="syncExport">Sichern</button>
+    <label class="btn">Laden<input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" data-bind="importFile" hidden></label>
+  </div>`;
+}
+
+const HELP_TOP = 'Oben rechts: <b>!</b> öffnet dieses Helpcenter, die <b>Sprechblase</b> das Feedback, der runde Knopf zeigt, ob alles gesichert ist (grüner ✓ / rotes ✕). Antippen öffnet Sichern und Laden. Ganz unten steht die Version.';
+function helpContent() {
+  const { parts: p } = route();
+  const li = a => `<ul>${a.map(x => `<li>${x}</li>`).join('')}</ul>`;
+  if (p[0] === 'sport' && p[1]) {
+    const sp = sportById(p[1]);
+    return [`Du befindest dich auf der Sportart-Seite <b>${esc(sp?.name || '')}</b>.`, li([
+      'Doppeltipp auf den Namen oben benennt die Sportart um.',
+      '„+ Eintrag“ erfasst direkt eine neue Tour für diese Sportart.',
+      ...(sportHasChart(sp) ? [
+        'Die Schwierigkeitsskala stellst du direkt auf der Karte um – alle Einträge im Graph und in der Liste rechnen sich sofort um.',
+        'Über die Chips filterst du nach Disziplin, Begehungsart und Zeitraum.',
+        'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet den Eintrag.',
+      ] : []),
+      'Nach links wischen über einen Eintrag → „Löschen“.',
+    ])];
+  }
+  if (p[0] === 'entry') {
+    return ['Du befindest dich auf der <b>Eintrags-Seite</b>.', li([
+      'Alle Felder sind optional (keine Muss-Felder).',
+      'Beim Klettern und Bouldern wählst du Disziplin-Tags (Box mit × zum Entfernen) und tickst darunter beliebig viele Routen schnell untereinander.',
+      'Unter „Fotos & Videos“ kannst du Bilder oder Videos hinzufügen und per ★ ein Hauptbild für die Listen wählen.',
+    ])];
+  }
+  if (p[0] === 'new-sport') {
+    return ['Du befindest dich auf der Seite <b>Neue Sportart</b>.', li([
+      'Vergib einen Namen und klicke dir die gewünschten Felder frei zusammen.',
+      'Aktivierst du „Schwierigkeitsgrad & Diagramm“, erscheint auf der Sportart-Seite ein Schwierigkeits-Verlauf.',
+    ])];
+  }
+  if (p[0] === 'fb') {
+    return ['Du befindest dich im <b>Feedback-Bereich</b>.', li([
+      'Hier sammelst du Ideen und Hinweise zur App; beim Sichern landen sie im Blatt „Feedback“ der Excel-Datei.',
+    ])];
+  }
+  return ['Du befindest dich auf der <b>Startseite</b>.', li([
+    '<b>Tour hinzufügen</b> oben legt sofort einen neuen Eintrag für eine beliebige Sportart an.',
+    '<b>Letzte Einträge</b> zeigt die neuesten Touren und lässt sich aufklappen.',
+    '<b>Sportarten</b> öffnet die Übersicht der jeweiligen Sportart. Mit „+ Sportart“ legst du eigene Sportarten an.',
+    'Nach links wischen über eine Tour oder Sportart → „Löschen“.',
+    'Alle Eingaben speichern lokal automatisch. Über den Sync-Knopf oben rechts exportierst du deine mehrblättrige <code>Tourenbericht.xlsx</code> („Sichern“) oder lädst sie wieder („Laden“).',
+  ])];
+}
+function viewHelp() {
+  const [intro, body] = helpContent();
+  return `<div class="backdrop" data-act="closeHelp"></div>
+  <div class="sheet help" role="dialog" aria-label="Helpcenter">
+    <div class="sheet-head"><h3>Helpcenter</h3><button class="icon-btn" data-act="closeHelp" aria-label="Schließen">✕</button></div>
+    <p>${intro}</p>${body}
+    <p class="muted sheet-note">${HELP_TOP}</p>
+    <p class="muted sheet-note" id="appver"></p>
+  </div>`;
+}
+function showVersion() {
+  const el = $('#appver'); if (!el || !window.caches) return;
+  caches.keys().then(k => { const v = k.filter(x => /^tb-v\d+$/.test(x)).sort((a, b) => parseInt(b.slice(4)) - parseInt(a.slice(4)))[0]; if (v && $('#appver')) $('#appver').textContent = `Version ${v.slice(3)}`; }).catch(() => {});
+}
+
+// =====================================================================
+// Aktionen & Eingabe-Bindung
+// =====================================================================
+const ACTIONS = {
+  openSync() { ui.sync = true; render(); },
+  closeSync() { ui.sync = false; render(); },
+  syncExport() { ui.sync = false; render(); exportExcel(); },
+  openHelp() { ui.help = true; render(); },
+  closeHelp() { ui.help = false; render(); },
+  openAddPicker() { ui.addPicker = true; render(); },
+  closeAddPicker() { ui.addPicker = false; render(); },
+  pickSport(el) { ui.addPicker = false; go(`#/entry/new?sport=${encodeURIComponent(el.dataset.id)}`); },
+  toggleRecent() { ui.recentExpanded = !ui.recentExpanded; render(); },
+
+  setScale(el) {
+    const sp = sportById(el.dataset.sp); if (!sp) return;
+    sp.scale = el.dataset.sc;
+    saveSports();
+    render();
+  },
+  filterTag(el) {
+    const v = el.dataset.v;
+    if (!v) ui.filterTags = [];
+    else if (ui.filterTags.includes(v)) ui.filterTags = ui.filterTags.filter(x => x !== v);
+    else ui.filterTags = [...ui.filterTags, v];
+    render();
+  },
+  filterStyle(el) {
+    const v = el.dataset.v;
+    if (!v) ui.filterStyles = [];
+    else if (ui.filterStyles.includes(v)) ui.filterStyles = ui.filterStyles.filter(x => x !== v);
+    else ui.filterStyles = [...ui.filterStyles, v];
+    render();
+  },
+  range(el) { ui.range = el.dataset.r; render(); },
+  openEntry(el) { if (el.dataset.id) go(`#/entry/${el.dataset.id}`); },
+
+  // Eintragsformular
+  addTag(el) {
+    const t = el.dataset.t;
+    if (form && t && !form.tags.includes(t)) { form.tags.push(t); render(); }
+  },
+  remTag(el) {
+    const t = el.dataset.t;
+    if (form) { form.tags = form.tags.filter(x => x !== t); render(); }
+  },
+  addCustomTag() {
+    const t = ui.customTagText.trim();
+    if (!form || !t) return;
+    if (!form.tags.includes(t)) form.tags.push(t);
+    const sp = sportById(form.sportId);
+    if (sp && !sp.tags.includes(t)) { sp.tags.push(t); saveSports(); }
+    ui.customTagText = '';
+    render();
+  },
+  setChipField(el) {
+    if (!form) return;
+    const k = el.dataset.k, v = el.dataset.v;
+    form.data[k] = form.data[k] === v ? '' : v;
+    render();
+  },
+  addRoute() {
+    if (!form) return;
+    const sp = sportById(form.sportId);
+    const sc = activeScale(sp);
+    const prev = form.routes[form.routes.length - 1];
+    form.routes.push({ grade: prev?.grade || '', scale: prev?.scale || sc, name: '', style: '' });
+    render();
+    const names = $$('#routeslist .r-name');
+    if (names.length) names[names.length - 1].focus();
+  },
+  saveEntry() {
+    if (!form) return;
+    const sp = sportById(form.sportId); if (!sp) return;
+    // Leere Routen ohne Grad, Name und Stil herausfiltern
+    const routes = (form.routes || []).filter(r => r.grade || (r.name || '').trim() || r.style).map(r => ({
+      grade: r.grade || '',
+      scale: r.scale || activeScale(sp),
+      name: (r.name || '').trim(),
+      style: r.style || '',
+    }));
+    const existing = !form.isNew ? entryById(form.id) : null;
+    if (existing) {
+      existing.date = form.date || isoToday();
+      existing.tags = [...form.tags];
+      existing.data = structuredClone(form.data);
+      existing.routes = routes;
+      existing.photo = form.photo || '';
+    } else {
+      state.entries.push({
+        id: form.id,
+        sportId: form.sportId,
+        date: form.date || isoToday(),
+        createdAt: `${form.date || isoToday()}T${hhmm(new Date())}`,
+        data: structuredClone(form.data),
+        tags: [...form.tags],
+        routes,
+        photo: form.photo || '',
+      });
+    }
+    const savedId = form.id;
+    form = null;
+    saveEntries();
+    toast('Tour gespeichert');
+    go(`#/entry/${savedId}`);
+  },
+  cancelEntry() {
+    if (!form) return;
+    const spId = form.sportId, existingId = form.isNew ? null : form.id;
+    if (form.isNew) discardGallery(form.id);
+    form = null;
+    go(existingId ? `#/entry/${existingId}` : `#/sport/${spId}`);
+  },
+  delEntry(el) {
+    const e = entryById(el.dataset.id);
+    if (!e || !confirm('Diesen Eintrag wirklich löschen?')) return;
+    discardGallery(e.id);
+    if (e.photo) forgetMedia(e.photo);
+    const spId = e.sportId;
+    state.entries = state.entries.filter(x => x.id !== e.id);
+    form = null;
+    saveEntries();
+    toast('Eintrag gelöscht');
+    go(`#/sport/${spId}`);
+  },
+
+  // Eigene Sportart
+  sbAddField() {
+    if (!sportBuilder) return;
+    sportBuilder.fields.push({ key: 'f_' + uid(), label: '', type: 'text', unit: '', options: '' });
+    render();
+  },
+  sbRemField(el) {
+    if (!sportBuilder) return;
+    sportBuilder.fields.splice(+el.dataset.i, 1);
+    render();
+  },
+  sbSave() {
+    if (!sportBuilder) return;
+    const name = sportBuilder.name.trim();
+    if (!name) return alert('Bitte einen Namen für die Sportart eingeben.');
+    if (state.sports.some(s => s.name.trim().toLowerCase() === name.toLowerCase())) return alert('Es gibt bereits eine Sportart mit diesem Namen.');
+    const fields = sportBuilder.fields.filter(f => f.label.trim()).map((f, i) => {
+      const base = { key: f.key || `f_${i}`, label: f.label.trim(), type: f.type };
+      if (f.type === 'number' && f.unit?.trim()) base.unit = f.unit.trim();
+      if (f.type === 'chips') base.options = String(f.options || '').split(',').map(x => x.trim()).filter(Boolean);
+      return base;
+    });
+    if (sportBuilder.withDifficulty) {
+      fields.unshift({ key: 'schwierigkeit', label: 'Schwierigkeitsgrad', type: 'grade' });
+    }
+    const taken = new Set([SP_SHEET.toLowerCase(), FB_SHEET.toLowerCase(), ...state.sports.map(s => (s.sheet || s.name).toLowerCase())]);
+    const id = 'sp_' + uid();
+    const scaleFamily = sportBuilder.withDifficulty ? sportBuilder.scaleFamily : null;
+    const sp = {
+      id,
+      name,
+      sheet: uniqueSheet(name, taken),
+      kind: 'tour',
+      scaleFamily,
+      scale: scaleFamily ? SCALES.FAMILIES[scaleFamily].defaultScale : '',
+      tags: [],
+      styles: [],
+      showChart: !!sportBuilder.withDifficulty,
+      created: isoToday(),
+      fields,
+    };
+    state.sports.push(sp);
+    sportBuilder = null;
+    saveSports();
+    toast(`„${name}“ angelegt`);
+    go(`#/sport/${id}`);
+  },
+
+  // Wischen -> Löschen
+  swipeDel(el) {
+    const w = el.closest('.swipe'); if (!w) return;
+    const { kind, id } = w.dataset;
+    closeSwipe();
+    if (kind === 'fb') { saveFeedback(feedbackList().filter(f => f.id !== id)); toast('Feedback gelöscht'); render(); }
+    else if (kind === 'route' && form) { form.routes.splice(+w.dataset.i, 1); render(); }
+    else if (kind === 'entry') {
+      const e = entryById(id);
+      if (!e || !confirm('Diesen Eintrag wirklich löschen?')) return;
+      discardGallery(e.id); if (e.photo) forgetMedia(e.photo);
+      state.entries = state.entries.filter(x => x.id !== id);
+      saveEntries(); toast('Eintrag gelöscht'); render();
+    }
+    else if (kind === 'sport') {
+      const sp = sportById(id); if (!sp) return;
+      const cnt = state.entries.filter(e => e.sportId === id).length;
+      if (!confirm(`Sportart „${sp.name}“ wirklich löschen?\n\nAlle ${cnt} Einträge dieser Sportart werden ebenfalls gelöscht.`)) return;
+      state.entries.filter(e => e.sportId === id).forEach(e => { discardGallery(e.id); if (e.photo) forgetMedia(e.photo); });
+      state.entries = state.entries.filter(e => e.sportId !== id);
+      state.sports = state.sports.filter(s => s.id !== id);
+      saveSports(); saveEntries(); toast('Sportart gelöscht'); render();
+    }
+  },
+
+  // Feedback
+  openFb() { if (route().parts[0] !== 'fb') ui.fbFrom = { hash: location.hash || '#/', page: pageLabel() }; go('#/fb'); },
+  saveFb() {
+    const title = (fbForm.title || '').trim();
+    if (!title) return alert('Bitte eine Überschrift eingeben.');
+    const list = feedbackList();
+    const f = fbForm.id && list.find(x => x.id === fbForm.id);
+    if (f) { f.title = title; f.text = (fbForm.text || '').trim(); }
+    else { const now = new Date(); list.push({ id: uid(), date: isoToday(), time: hhmm(now), page: fbForm.page, title, text: (fbForm.text || '').trim() }); }
+    saveFeedback(list); fbForm = null; toast('Feedback gespeichert'); go('#/fb');
+  },
+  delFb() {
+    if (!confirm('Dieses Feedback löschen?')) return;
+    saveFeedback(feedbackList().filter(f => f.id !== fbForm.id)); fbForm = null; toast('Feedback gelöscht'); go('#/fb');
+  },
+
+  // Galerie
+  openMedia(el) { viewer = { eid: el.dataset.eid, i: +el.dataset.i }; renderViewer(); },
+  async openTitle(el) {
+    const eid = el.dataset.eid;
+    const list = await galList(eid);
+    viewer = { eid, i: Math.max(0, list.findIndex(m => m.n === curTitlePhoto(eid))) };
+    renderViewer();
+  },
+  closeMedia() { viewer = null; renderViewer(); },
+  navMedia(el) { viewer.i += +el.dataset.d; renderViewer(); },
+  async titleMedia() {
+    const list = await galList(viewer.eid);
+    setTitlePhoto(viewer.eid, list[viewer.i].n);
+    toast('Als Hauptbild gesetzt');
+    render(); renderViewer();
+  },
+  async delMedia() {
+    const { eid } = viewer;
+    const list = await galList(eid);
+    const m = list[viewer.i];
+    if (!confirm(`${m.kind === 'video' ? 'Dieses Video' : 'Dieses Foto'} löschen?`)) return;
+    const rest = list.filter(x => x !== m);
+    await galSave(eid, rest);
+    forgetMedia(m.n);
+    if (m.n === curTitlePhoto(eid)) setTitlePhoto(eid, rest.find(x => x.kind === 'image')?.n || '');
+    if (!rest.length) viewer = null;
+    render(); renderViewer();
+  },
+};
+
+const BIND = {
+  homeSportSearch(el) { ui.homeSportSearch = el.value; $('#sportlist').innerHTML = homeSportsHTML(); },
+  sportSearch(el) { ui.sportSearch = el.value; render(); },
+  formDate(el) { if (form) form.date = el.value; },
+  customTagText(el) { ui.customTagText = el.value; },
+  fVal(el) { if (form) form.data[el.dataset.k] = el.value; },
+  fNum(el) { if (form) form.data[el.dataset.k] = parseNum(el.value); },
+  fGrade(el) { if (form) { form.data[el.dataset.k] = el.value; form.data[`${el.dataset.k}_scale`] = el.dataset.sc; } },
+  rGrade(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) { r.grade = el.value; r.scale = el.dataset.sc || activeScale(sportById(form.sportId)); } } },
+  rName(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) r.name = el.value; } },
+  rStyle(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) r.style = el.value; } },
+  sbName(el) { if (sportBuilder) sportBuilder.name = el.value; },
+  sbDiff(el) { if (sportBuilder) { sportBuilder.withDifficulty = el.checked; render(); } },
+  sbFamily(el) { if (sportBuilder) sportBuilder.scaleFamily = el.value; },
+  sbFLabel(el) { if (sportBuilder) sportBuilder.fields[+el.dataset.i].label = el.value; },
+  sbFType(el) { if (sportBuilder) { sportBuilder.fields[+el.dataset.i].type = el.value; render(); } },
+  sbFUnit(el) { if (sportBuilder) sportBuilder.fields[+el.dataset.i].unit = el.value; },
+  sbFOpts(el) { if (sportBuilder) sportBuilder.fields[+el.dataset.i].options = el.value; },
+  fb(el) { fbForm[el.dataset.k] = el.value; },
+  importFile(el) { const f = el.files && el.files[0]; el.value = ''; if (ui.sync) { ui.sync = false; render(); } if (f) importExcel(f); },
+  async media(el) {
+    const files = [...(el.files || [])];
+    el.value = '';
+    if (!files.length) return;
+    toast(files.length > 1 ? `${files.length} Dateien werden gespeichert …` : 'Wird gespeichert …');
+    await addMedia(el.dataset.eid, files);
+    toast(files.length > 1 ? `${files.length} Dateien hinzugefügt` : 'Hinzugefügt');
+    render();
+  },
+};
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const fn = ACTIONS[el.dataset.act];
+  if (!fn) return;
+  e.preventDefault();
+  fn(el, e);
+});
+const onBind = e => { const el = e.target; const b = el.dataset && el.dataset.bind; if (b && BIND[b]) BIND[b](el, e); };
+document.addEventListener('input', e => { if (e.target.type !== 'file') onBind(e); });
+document.addEventListener('change', e => {
+  if (e.target.type === 'file' || e.target.type === 'checkbox' || e.target.type === 'radio' || e.target.tagName === 'SELECT') onBind(e);
+});
+
+// Doppeltipp zum Umbenennen einer Sportart
+let lastTap = { key: '', t: 0 };
+document.addEventListener('click', e => {
+  const h = e.target.closest('[data-rename]'); if (!h) return;
+  const now = Date.now(), key = h.dataset.rename;
+  if (lastTap.key === key && now - lastTap.t < 450) { lastTap = { key: '', t: 0 }; ui.rename = key; render(); }
+  else lastTap = { key, t: now };
+});
+function finishRename(inp, save) {
+  if (!ui.rename) return;
+  const key = inp.dataset.renameIn, name = inp.value.trim();
+  ui.rename = null;
+  if (save && name) {
+    const [kind, id] = key.split(':');
+    if (kind === 'sport') {
+      const sp = sportById(id);
+      if (sp && sp.name !== name) {
+        if (state.sports.some(s => s.id !== id && s.name.trim().toLowerCase() === name.toLowerCase())) alert('Es gibt bereits eine Sportart mit diesem Namen.');
+        else {
+          const taken = new Set([SP_SHEET.toLowerCase(), FB_SHEET.toLowerCase(), ...state.sports.filter(s => s.id !== id).map(s => (s.sheet || s.name).toLowerCase())]);
+          sp.name = name;
+          sp.sheet = uniqueSheet(name, taken);
+          saveSports();
+          toast('Umbenannt');
+        }
+      }
+    }
+  }
+  render();
+}
+document.addEventListener('keydown', e => {
+  const inp = e.target.closest?.('.rename-in'); if (!inp) return;
+  if (e.key === 'Enter') { e.preventDefault(); finishRename(inp, true); }
+  else if (e.key === 'Escape') finishRename(inp, false);
+});
+document.addEventListener('focusout', e => {
+  if (e.target.classList?.contains('rename-in')) finishRename(e.target, true);
+});
+
+// =====================================================================
+// Nach links wischen -> „Löschen“-Knopf
+// =====================================================================
+const SWIPE_W = 96;
+let sw = null;
+let openSwipe = null;
+let blockClick = false;
+const swipeContent = w => w.querySelector(':scope > :not(.swipe-del)');
+function closeSwipe(except) {
+  if (!openSwipe || openSwipe === except) return;
+  const c = swipeContent(openSwipe); if (c) c.style.transform = '';
+  openSwipe.classList.remove('open'); openSwipe = null;
+}
+function swipeStart(target, x, y) {
+  sw = null;
+  if (target.closest('.swipe-del, button')) return;
+  const w = target.closest('.swipe');
+  if (!w) return;
+  if (w.dataset.kind !== 'route' && target.closest('input, select, textarea')) return;
+  sw = { w, c: swipeContent(w), startX: x, startY: y, base: w === openSwipe ? -SWIPE_W : 0, dx: 0, mode: null };
+}
+function swipeMove(e, x, y) {
+  const s = sw; if (!s) return;
+  const dx = x - s.startX, dy = y - s.startY;
+  if (!s.mode) {
+    if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) { s.mode = 'h'; closeSwipe(s.w); s.w.classList.add('swiping'); }
+    else if (Math.abs(dy) > 10) { sw = null; return; }
+    else return;
+  }
+  if (e.cancelable) e.preventDefault();
+  s.dx = Math.min(0, Math.max(-SWIPE_W * 1.5, s.base + dx));
+  s.c.style.transform = `translateX(${s.dx}px)`;
+}
+function swipeEnd(e) {
+  const s = sw; sw = null;
+  if (!s || s.mode !== 'h') return;
+  if (e && e.cancelable) e.preventDefault();
+  blockClick = true; setTimeout(() => { blockClick = false; }, 400);
+  s.w.classList.remove('swiping');
+  if (s.dx < -SWIPE_W / 2) { s.c.style.transform = `translateX(${-SWIPE_W}px)`; s.w.classList.add('open'); openSwipe = s.w; }
+  else { s.c.style.transform = ''; s.w.classList.remove('open'); if (openSwipe === s.w) openSwipe = null; }
+}
+document.addEventListener('touchstart', e => { if (e.touches.length === 1) swipeStart(e.target, e.touches[0].clientX, e.touches[0].clientY); else sw = null; }, { passive: true });
+document.addEventListener('touchmove', e => swipeMove(e, e.touches[0].clientX, e.touches[0].clientY), { passive: false });
+document.addEventListener('touchend', swipeEnd, { passive: false });
+document.addEventListener('touchcancel', () => { sw = null; });
+document.addEventListener('mousedown', e => { if (e.button === 0) swipeStart(e.target, e.clientX, e.clientY); });
+document.addEventListener('mousemove', e => { if (e.buttons & 1) swipeMove(e, e.clientX, e.clientY); });
+document.addEventListener('mouseup', swipeEnd);
+document.addEventListener('click', e => {
+  if (e.target.closest('.swipe-del')) return;
+  if (blockClick) { e.preventDefault(); e.stopPropagation(); blockClick = false; return; }
+  if (openSwipe) { e.preventDefault(); e.stopPropagation(); closeSwipe(); }
+}, true);
+
+window.addEventListener('hashchange', () => {
+  ui.addPicker = false; ui.sync = false; ui.help = false;
+  if (ui.rename && !location.hash.includes(ui.rename.split(':')[1])) ui.rename = null;
+  if (viewer) { viewer = null; renderViewer(); }
+  window.scrollTo(0, 0);
+  render();
+});
+let resizeT;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeT);
+  resizeT = setTimeout(() => {
+    const { parts: p } = route();
+    if (p[0] === 'sport' && p[1] && $('#chart1')) {
+      const sp = sportById(p[1]);
+      if (sp) drawSportChart(sp, entriesOfSport(sp.id));
+    }
+  }, 150);
+});
+
+// =====================================================================
+// Start
+// =====================================================================
+function init() {
+  if (typeof XLSX === 'undefined') {
+    $('#app').innerHTML = `<main class="login"><h1>Tourenbuch</h1><p>Die Excel-Bibliothek konnte nicht geladen werden. Bitte die App einmal mit Internetverbindung öffnen.</p></main>`;
+    return;
+  }
+  if (!localStorage.getItem(LS.init)) {
+    state.sports = structuredClone(DEFAULT_SPORTS);
+    state.entries = structuredClone(SEED_ENTRIES);
+    saveJSON(LS.sports, state.sports);
+    saveJSON(LS.entries, state.entries);
+    localStorage.setItem(LS.init, '1');
+  } else {
+    state.sports = loadJSON(LS.sports, []);
+    state.entries = loadJSON(LS.entries, []);
+  }
+  render();
+
+  if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    const hadSW = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadSW && !reloaded) { reloaded = true; location.reload(); } });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {}); });
+  }
+}
+init();
