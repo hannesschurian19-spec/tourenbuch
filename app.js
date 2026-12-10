@@ -20,7 +20,7 @@ const LS = {
 
 const SP_SHEET = 'Sportarten';
 const FB_SHEET = 'Feedback';
-const FB_HEAD = ['Datum', 'Uhrzeit', 'Seite', 'Überschrift', 'Beschreibung'];
+const FB_HEAD = ['Datum', 'Uhrzeit', 'Seite', 'Beschreibung'];
 const DATE_FMT = 'dd.mm.yyyy';
 
 // =====================================================================
@@ -37,13 +37,19 @@ const fmtNum = n => (n == null || n === '' || isNaN(n)) ? '' : String(Math.round
 const parseNum = s => {
   if (s == null) return null;
   if (typeof s === 'number') return isFinite(s) ? s : null;
-  const t = String(s).trim().replace(',', '.');
+  let t = String(s).trim();
   if (t === '') return null;
+  // Deutsche Schreibweise: „1.700“ oder „1.700,5“ = Tausenderpunkt
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(t)) t = t.replace(/\./g, '');
+  t = t.replace(',', '.');
   const n = Number(t);
   return isFinite(n) ? n : null;
 };
 const loadJSON = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } };
-const saveJSON = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const saveJSON = (k, v) => {
+  try { localStorage.setItem(k, JSON.stringify(v)); }
+  catch { alert('Der App-Speicher ist voll – die letzte Änderung konnte nicht gespeichert werden. Bitte über den Knopf oben rechts sichern.'); }
+};
 
 function toast(msg) {
   const t = $('#toast');
@@ -100,7 +106,7 @@ const idb = (() => {
     const r = indexedDB.open('tourenbericht', 1);
     r.onupgradeneeded = () => r.result.createObjectStore('kv');
     r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
+    r.onerror = () => { p = null; rej(r.error); };
   }));
   const tx = async (mode, fn) => {
     const db = await open();
@@ -109,6 +115,8 @@ const idb = (() => {
       const req = fn(t.objectStore('kv'));
       t.oncomplete = () => res(req && req.result);
       t.onerror = () => rej(t.error);
+      // z. B. Speicher voll: Transaktion wird abgebrochen, ohne onerror
+      t.onabort = () => rej(t.error || new Error('Speichern abgebrochen'));
     });
   };
   return {
@@ -137,7 +145,9 @@ const ui = {
   sync: false,
   help: false,
   rename: null,
-  customTagText: '',
+  mpOpen: null,     // geöffnete Mehrfachauswahl (Dropdown)
+  inline: null,     // { id, part } – Feld, das gerade direkt in der Eintragsansicht bearbeitet wird
+  rangeEnd: null,   // Ende des Diagramm-Zeitraums (null = heute), per Wischen verschiebbar
 };
 
 let form = null;         // aktuelles Eintragsformular
@@ -174,14 +184,30 @@ function routeIndex(route, sport) {
   return SCALES.indexOf(route.grade, srcScale);
 }
 
+// Eine Route kann mehrere Begehungsarten haben; gespeichert als Text „Vorstieg, Rotpunkt“
+const styleList = r => String(r?.style || '').split(',').map(s => s.trim()).filter(Boolean);
+const hasStyle = (r, filter) => !filter.length || styleList(r).some(s => filter.includes(s));
+
 function matchingRoutes(entry, sport, tagsFilter = [], stylesFilter = []) {
   const routes = entry.routes || [];
   if (tagsFilter.length && !(entry.tags || []).some(t => tagsFilter.includes(t))) return [];
-  return routes.filter(r => {
-    if (stylesFilter.length && !stylesFilter.includes(r.style || '')) return false;
-    return true;
-  });
+  return routes.filter(r => hasStyle(r, stylesFilter));
 }
+
+// Aufklappbare Mehrfachauswahl (Dropdown mit Häkchen), z. B. für Disziplin und Begehungsart.
+// key: eindeutiger Name (ui.mpOpen), options: Werte, selected: gewählte Werte, act/attrs: Aktion beim Antippen
+function multiPickHTML(key, options, selected, { act, attrs = '', empty = 'Auswählen', cls = '' } = {}) {
+  const open = ui.mpOpen === key;
+  const opts = [...new Set([...options, ...selected])];
+  const txt = selected.length ? selected.join(', ') : empty;
+  return `<div class="mpick ${cls} ${open ? 'open' : ''}">
+    <button type="button" class="mpick-btn ${selected.length ? '' : 'is-empty'}" data-act="mpToggle" data-mp="${esc(key)}" aria-expanded="${open}"><span>${esc(txt)}</span></button>
+    ${open ? `<div class="mpick-list" role="group">
+      ${opts.map(o => `<button type="button" class="mpick-opt ${selected.includes(o) ? 'on' : ''}" data-act="${act}" data-v="${esc(o)}" ${attrs}><span class="mpick-check">${selected.includes(o) ? '✓' : ''}</span>${esc(o)}</button>`).join('')}
+    </div>` : ''}
+  </div>`;
+}
+function tagsLabel(sp) { return sp.kind === 'routes' ? 'Disziplin' : 'Tags'; }
 
 function hardestRouteOf(entries, sport, tagsFilter = [], stylesFilter = []) {
   const sc = activeScale(sport);
@@ -303,9 +329,9 @@ function sportEntriesSheet(sport) {
 
 function feedbackSheet(list) {
   const rows = [...list].sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
-  const ws = XLSX.utils.aoa_to_sheet([FB_HEAD, ...rows.map(f => [isoToSerial(f.date), f.time, f.page, f.title, f.text || ''])]);
+  const ws = XLSX.utils.aoa_to_sheet([FB_HEAD, ...rows.map(f => [isoToSerial(f.date), f.time, f.page, fbText(f)])]);
   setDateFormat(ws, 0, rows.length);
-  ws['!cols'] = [{ wch: 12 }, { wch: 8 }, { wch: 30 }, { wch: 30 }, { wch: 80 }];
+  ws['!cols'] = [{ wch: 12 }, { wch: 8 }, { wch: 30 }, { wch: 100 }];
   return ws;
 }
 
@@ -357,8 +383,11 @@ async function importExcel(file) {
       if (!r[0]) continue;
       let fields = [];
       try { fields = JSON.parse(r[10] || '[]'); } catch { fields = []; }
+      if (!Array.isArray(fields)) fields = [];
+      fields = fields.filter(f => f && typeof f.key === 'string').map(f => ({ ...f, label: String(f.label ?? f.key), ...(f.type === 'chips' ? { options: Array.isArray(f.options) ? f.options.map(String) : String(f.options ?? '').split(',').map(x => x.trim()).filter(Boolean) } : {}) }));
       sports.push({
-        id: String(r[0]),
+        // IDs landen in HTML-Attributen und Links: nur einfache Zeichen zulassen
+        id: /^[\w-]+$/.test(String(r[0])) ? String(r[0]) : 'sp_' + uid(),
         name: String(r[1] ?? 'Sportart'),
         kind: String(r[2] || 'tour'),
         sheet: String(r[3] || sanitizeSheet(r[1])),
@@ -442,10 +471,12 @@ async function importExcel(file) {
     }
     const fbs = [];
     if (wb.Sheets[FB_SHEET]) {
-      for (const r of XLSX.utils.sheet_to_json(wb.Sheets[FB_SHEET], { header: 1, raw: true, defval: null }).slice(1)) {
-        if (r[3] != null && String(r[3]).trim()) {
-          fbs.push({ id: uid(), date: toISODate(r[0]) || isoToday(), time: toTime(r[1]), page: String(r[2] ?? ''), title: String(r[3]).trim(), text: String(r[4] ?? '') });
-        }
+      const fbRows = XLSX.utils.sheet_to_json(wb.Sheets[FB_SHEET], { header: 1, raw: true, defval: null });
+      // Altes Format hatte zusätzlich eine Spalte „Überschrift“ (Index 3) vor der Beschreibung
+      const oldFormat = (fbRows[0] || []).includes('Überschrift');
+      for (const r of fbRows.slice(1)) {
+        const text = (oldFormat ? [r[3], r[4]] : [r[3]]).map(v => String(v ?? '').trim()).filter(Boolean).join('\n');
+        if (text) fbs.push({ id: uid(), date: toISODate(r[0]) || isoToday(), time: toTime(r[1]), page: String(r[2] ?? ''), text });
       }
     }
     if (!confirm(`Daten aus „${file.name}“ laden?\n\n${sports.length} Sportarten, ${entries.length} Einträge${fbs.length ? `, ${fbs.length} Feedback` : ''}.\n\nDie aktuellen Daten auf diesem Gerät werden dadurch ersetzt.`)) return;
@@ -454,6 +485,7 @@ async function importExcel(file) {
     saveJSON(LS.sports, state.sports);
     saveJSON(LS.entries, state.entries);
     saveJSON(LS.feedback, fbs);
+    migrate();
     localStorage.setItem(LS.init, '1');
     localStorage.removeItem(LS.dirty);
     toast('Daten geladen');
@@ -482,6 +514,8 @@ function updateSaveBadge() { const b = $('.sync'); if (b) b.outerHTML = saveBadg
 // Feedback
 // =====================================================================
 const feedbackList = () => loadJSON(LS.feedback, []);
+// Früher gab es Überschrift + Beschreibung; jetzt nur noch ein Textfeld
+const fbText = f => [f.title, f.text].map(v => String(v ?? '').trim()).filter(Boolean).join('\n');
 function saveFeedback(list) { saveJSON(LS.feedback, list); markDirty(); }
 function pageLabel() {
   const { parts: p } = route();
@@ -497,7 +531,7 @@ function viewFeedbackList() {
   <main>
     <a class="btn add" href="#/fb/new">+ Feedback</a>
     <div class="list fb-list">
-      ${list.map(f => swipeWrap(`<a class="row fb-row" href="#/fb/${f.id}"><span class="row-name fb-text"><b>${esc(f.title)}</b>
+      ${list.map(f => swipeWrap(`<a class="row fb-row" href="#/fb/${f.id}"><span class="row-name fb-text"><span class="fb-line">${esc(fbText(f))}</span>
         <small class="muted">${fmtDate(toTs(f.date))}, ${esc(f.time)} · ${esc(f.page)}</small></span><span class="chev">›</span></a>`, 'fb', `data-id="${f.id}"`)).join('')
         || '<p class="empty">Noch kein Feedback.</p>'}
     </div>
@@ -507,14 +541,13 @@ function viewFeedbackEdit(id) {
   const f = id ? feedbackList().find(x => x.id === id) : null;
   if (id && !f) return notFound();
   if (!fbForm || fbForm.key !== location.hash) {
-    fbForm = { key: location.hash, id, title: f?.title || '', text: f?.text || '', page: f?.page || ui.fbFrom?.page || 'Startseite' };
+    fbForm = { key: location.hash, id, text: f ? fbText(f) : '', page: f?.page || ui.fbFrom?.page || 'Startseite' };
   }
   const when = f ? `${fmtDate(toTs(f.date))}, ${f.time}` : 'jetzt';
   return `${header(id ? 'Feedback bearbeiten' : 'Neues Feedback', { back: '#/fb', fb: false })}
   <main class="form">
     <p class="muted fb-meta">Seite: <b>${esc(fbForm.page)}</b> · ${esc(when)}</p>
-    <label class="field"><span>Überschrift</span><input data-bind="fb" data-k="title" value="${esc(fbForm.title)}" placeholder="z. B. Skala fehlt"></label>
-    <label class="field"><span>Beschreibung</span><textarea data-bind="fb" data-k="text" rows="6" placeholder="Was ist dir aufgefallen, was wünschst du dir?">${esc(fbForm.text)}</textarea></label>
+    <label class="field"><span>Beschreibung</span><textarea data-bind="fb" data-k="text" rows="8" placeholder="Was ist dir aufgefallen, was wünschst du dir?">${esc(fbForm.text)}</textarea></label>
     <div class="actions">
       <button class="btn primary" data-act="saveFb">Speichern</button>
       <a class="btn" href="#/fb">Abbrechen</a>
@@ -615,7 +648,6 @@ function galSection(entryId) {
   return `<section class="gallery card-flat">
     <div class="gal-head"><h3>Fotos &amp; Videos</h3><span class="muted" id="galcount"></span></div>
     <div class="gal-grid" id="gal" data-eid="${esc(entryId)}"></div>
-    <p class="hint gal-hint">Tippe ein Foto an, um es als Hauptbild zu wählen.</p>
     <div class="photo-btns">
       <label class="btn">Aufnehmen<input type="file" accept="image/*,video/*" capture="environment" data-bind="media" data-eid="${esc(entryId)}" hidden></label>
       <label class="btn">Hochladen<input type="file" accept="image/*,video/*" multiple data-bind="media" data-eid="${esc(entryId)}" hidden></label>
@@ -632,7 +664,6 @@ async function fillGallery(entryId) {
       ${m.n === title ? '<span class="gal-star" title="Hauptbild">★</span>' : ''}
     </button>`).join('') : '<p class="muted gal-empty">Noch keine Fotos oder Videos.</p>';
   const c = $('#galcount'); if (c) c.textContent = list.length ? String(list.length) : '';
-  const h = $('.gal-hint'); if (h) h.hidden = !list.some(m => m.kind === 'image');
   loadPhotos(el);
   $$('[data-vid]', el).forEach(v => getPhotoURL(v.dataset.vid).then(u => { if (u) v.src = u + '#t=0.1'; }));
 }
@@ -716,8 +747,8 @@ function render() {
 
 function header(title, { back, right = '', fb = true, rename = '' } = {}) {
   const h1 = rename && ui.rename === rename
-    ? `<input class="rename-in" data-rename-in="${rename}" value="${esc(title)}" enterkeyhint="done" aria-label="Neuer Name">`
-    : `<h1 ${rename ? `data-rename="${rename}" title="Doppeltippen zum Umbenennen"` : ''}>${esc(title)}</h1>`;
+    ? `<input class="rename-in" data-rename-in="${esc(rename)}" value="${esc(title)}" enterkeyhint="done" aria-label="Neuer Name">`
+    : `<h1 ${rename ? `data-rename="${esc(rename)}" title="Doppeltippen zum Umbenennen"` : ''}>${esc(title)}</h1>`;
   if (rename && ui.rename === rename) afterRender.push(() => { const i = $('.rename-in'); if (i) { i.focus(); i.select(); } });
   return `<header class="top">
     ${back ? `<a class="icon-btn" href="${back}" aria-label="Zurück">‹</a>` : ''}
@@ -810,7 +841,7 @@ function viewAddPicker() {
         <span class="chev">›</span>
       </button>`).join('')}
     </div>
-    <a class="btn add" href="#/new-sport" data-act="closeAddPicker">+ Neue Sportart</a>
+    <a class="btn add" href="#/new-sport">+ Neue Sportart</a>
   </div>`;
 }
 
@@ -881,12 +912,13 @@ function viewSport(sportId) {
     ui.filterTags = [];
     ui.filterStyles = [];
     ui.sportSearch = '';
+    ui.rangeEnd = null;
   }
   const all = entriesOfSport(sportId);
   const q = ui.sportSearch.trim().toLowerCase();
   const filteredList = all.filter(e => {
     if (ui.filterTags.length && !(e.tags || []).some(t => ui.filterTags.includes(t))) return false;
-    if (ui.filterStyles.length && sp.kind === 'routes' && !(e.routes || []).some(r => ui.filterStyles.includes(r.style || ''))) return false;
+    if (ui.filterStyles.length && sp.kind === 'routes' && !(e.routes || []).some(r => hasStyle(r, ui.filterStyles))) return false;
     if (q) {
       const txt = [entryTitle(e, sp), e.data?.land, e.data?.partner, e.data?.bemerkung, ...(e.routes || []).map(r => r.name)].join(' ').toLowerCase();
       if (!txt.includes(q)) return false;
@@ -940,22 +972,119 @@ function viewSport(sportId) {
     <section>
       <h2>Einträge (${filteredList.length})</h2>
       ${all.length > 6 ? `<input class="search" type="search" placeholder="Suchen…" data-bind="sportSearch" value="${esc(ui.sportSearch)}">` : ''}
-      <div id="entrylist">
-        ${filteredList.length ? filteredList.map(e => entryRowHTML(e, false)).join('') : `<p class="empty">${all.length ? 'Keine Treffer für diese Auswahl.' : 'Noch keine Einträge.'}</p>`}
-      </div>
+      <div id="entrylist">${entryListHTML(filteredList, all)}</div>
     </section>
+    ${timelineHTML()}
   </main>`;
 }
+
+function entryListHTML(list, all) {
+  ui.tlList = list;
+  if (list.length >= 8) afterRender.push(setupTimeline);
+  return list.length ? list.map(e => entryRowHTML(e, false)).join('') : `<p class="empty">${all.length ? 'Keine Treffer für diese Auswahl.' : 'Noch keine Einträge.'}</p>`;
+}
+
+// =====================================================================
+// Zeitleiste rechts an der Eintragsliste: gedrückt halten zeigt das Datum,
+// ziehen springt schnell durch die Einträge
+// =====================================================================
+const timelineHTML = () => `<div class="tl" id="tl" aria-hidden="true"><div class="tl-track"></div><div class="tl-years"></div><div class="tl-bubble" hidden></div></div>`;
+let tlState = null;
+function setupTimeline() {
+  const tl = $('#tl'), list = ui.tlList || [];
+  if (!tl) return;
+  tl.classList.toggle('on', list.length >= 8);
+  // Jahresmarken an der Stelle des ersten (neuesten) Eintrags eines Jahres
+  const years = $('.tl-years', tl);
+  const n = list.length, seen = new Set(), marks = [];
+  list.forEach((e, i) => {
+    const y = (e.date || '').slice(0, 4);
+    if (y && !seen.has(y)) { seen.add(y); marks.push({ y, f: n > 1 ? i / (n - 1) : 0 }); }
+  });
+  let last = -1;
+  years.innerHTML = marks.filter(m => { if (m.f - last < 0.06) return false; last = m.f; return true; })
+    .map(m => `<span style="top:${(m.f * 100).toFixed(1)}%">${esc(m.y.slice(2))}</span>`).join('');
+  updateTimelineVisibility();
+}
+function updateTimelineVisibility() {
+  const tl = $('#tl'), list = $('#entrylist');
+  if (!tl || !list) return;
+  const r = list.getBoundingClientRect();
+  const headBottom = $('header.top')?.getBoundingClientRect().bottom || 60;
+  const top = Math.max(headBottom + 8, r.top), bottom = Math.min(innerHeight - 16, r.bottom);
+  const show = bottom - top > 120;
+  tl.classList.toggle('visible', show);
+  list.classList.toggle('with-tl', tl.classList.contains('on'));
+  // Leiste nur neben der Liste, damit sie Diagramm und Filter nicht überdeckt
+  if (show) { tl.style.top = `${top}px`; tl.style.bottom = `${innerHeight - bottom}px`; }
+}
+window.addEventListener('scroll', () => { if (!tlState) updateTimelineVisibility(); }, { passive: true });
+
+function timelinePick(y) {
+  const tl = $('#tl'), track = $('.tl-track', tl), list = ui.tlList || [];
+  const rows = $$('#entrylist > .swipe');
+  if (!list.length || !rows.length) return;
+  const r = track.getBoundingClientRect();
+  const f = Math.min(1, Math.max(0, (y - r.top) / r.height));
+  const i = Math.round(f * (rows.length - 1));
+  const e = list[i], row = rows[i];
+  if (!e || !row) return;
+  if (tlState.i !== i) {
+    tlState.i = i;
+    $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit'));
+    row.classList.add('tl-hit');
+    const rr = row.getBoundingClientRect();
+    window.scrollTo(0, window.scrollY + rr.top - innerHeight / 2 + rr.height / 2);
+  }
+  const b = $('.tl-bubble', tl);
+  b.innerHTML = `<b>${fmtDateISO(e.date)}</b><span>${esc(entryTitle(e, sportById(e.sportId)))}</span>`;
+  b.style.top = `${Math.min(r.height - 20, Math.max(20, y - r.top))}px`;
+  b.hidden = false;
+}
+document.addEventListener('pointerdown', ev => {
+  const tl = ev.target.closest?.('#tl.on.visible'); if (!tl) return;
+  ev.preventDefault();
+  tlState = { id: ev.pointerId, y: ev.clientY, active: false, i: -1 };
+  try { tl.setPointerCapture(ev.pointerId); } catch {}
+  // Länger drücken (250 ms) aktiviert die Zeitleiste
+  tlState.timer = setTimeout(() => {
+    if (!tlState) return;
+    tlState.active = true; tl.classList.add('active');
+    timelinePick(tlState.y);
+  }, 250);
+});
+document.addEventListener('pointermove', ev => {
+  if (!tlState || ev.pointerId !== tlState.id) return;
+  tlState.y = ev.clientY;
+  if (tlState.active) timelinePick(ev.clientY);
+});
+const tlEnd = ev => {
+  if (!tlState || ev.pointerId !== tlState.id) return;
+  clearTimeout(tlState.timer);
+  tlState = null;
+  const tl = $('#tl'); if (!tl) return;
+  tl.classList.remove('active');
+  $('.tl-bubble', tl).hidden = true;
+  setTimeout(() => $$('#entrylist .tl-hit').forEach(x => x.classList.remove('tl-hit')), 600);
+};
+document.addEventListener('pointerup', tlEnd);
+document.addEventListener('pointercancel', tlEnd);
 
 // =====================================================================
 // Schwierigkeits-Diagramm (SVG)
 // =====================================================================
-function rangeFromTs(entries, sp) {
-  const now = Date.now();
-  const months = { '3m': 3, '6m': 6, '1y': 12, '2y': 24 }[ui.range];
-  if (months) { const d = new Date(); d.setMonth(d.getMonth() - months); return d.getTime(); }
+const RANGE_MONTHS = { '3m': 3, '6m': 6, '1y': 12, '2y': 24 };
+// Sichtbarer Zeitraum des Diagramms; bei festen Zeiträumen per Wischen verschiebbar (ui.rangeEnd)
+function chartWindow(entries, sp) {
+  // Einträge liegen auf 12:00 Uhr – heute also bis Tagesende einbeziehen
+  const now = Math.max(Date.now(), toTs(isoToday()));
+  const months = RANGE_MONTHS[ui.range];
   const ts = entries.map(e => toTs(e.date));
-  return Math.min(toTs(sp.created || isoToday()), ...ts, now - 864e5);
+  const first = Math.min(toTs(sp.created || isoToday()), ...ts, now - 864e5);
+  if (!months) return { from: first, to: now, first, pannable: false };
+  const to = ui.rangeEnd == null ? now : ui.rangeEnd;
+  const d = new Date(to); d.setMonth(d.getMonth() - months);
+  return { from: d.getTime(), to, first, pannable: true };
 }
 
 function drawSportChart(sp, entries) {
@@ -966,9 +1095,12 @@ function drawSportChart(sp, entries) {
   if (!fam) { el.innerHTML = ''; return; }
   const scLabel = fam.scales.find(s => s.key === sc)?.label || sc;
   const legend = `<div class="legend"><span><i class="sw s1"></i>Schwerste Route</span><span><i class="sw s2"></i>Weitere Routen</span></div>`;
-  const head = `<div class="chart-head"><h3>Schwierigkeitsverlauf (${esc(scLabel)})</h3>${legend}</div>`;
-
-  const from = rangeFromTs(entries, sp), to = Date.now();
+  const win = chartWindow(entries, sp);
+  const { from, to } = win;
+  const back = ui.rangeEnd != null && win.pannable
+    ? `<button type="button" class="chip chart-now" data-act="rangeNow">Bis heute</button>` : '';
+  const head = `<div class="chart-head"><div class="chart-title"><h3>Schwierigkeitsverlauf (${esc(scLabel)})</h3>${back}</div>${legend}</div>`;
+  bindChartPan(el, sp, entries, win);
   const pts = [];
   if (sp.kind === 'routes') {
     for (const e of entries) {
@@ -1084,7 +1216,47 @@ function drawSportChart(sp, entries) {
     tip.style.left = `${Math.min(Math.max(left, 105), r.width - 105)}px`;
   };
   hit.addEventListener('pointerdown', show);
-  hit.addEventListener('pointermove', ev => { if (ev.pointerType === 'mouse' || ev.buttons) show(ev); });
+  // Ziehen zeigt die Tagesdetails nur, wenn der Zeitraum nicht verschiebbar ist („Gesamt“); Maus zeigt sie beim Darüberfahren
+  hit.addEventListener('pointermove', ev => { if (ev.buttons ? !win.pannable : ev.pointerType === 'mouse') show(ev); });
+}
+
+// Seitlich wischen im Diagramm verschiebt den Zeitraum (nur bei 3M/6M/1J/2J)
+function bindChartPan(el, sp, entries, win) {
+  const pan = el._pan || (el._pan = { st: null, raf: 0 });
+  pan.ctx = { sp, entries, win };
+  if (pan.bound) return;
+  pan.bound = true;
+  el.addEventListener('pointerdown', ev => {
+    const svg = ev.target.closest('.plot svg');
+    if (!svg || !pan.ctx.win.pannable) return;
+    const { from, to } = pan.ctx.win;
+    const r = svg.getBoundingClientRect();
+    // Breite der Zeichenfläche in Bildschirm-Pixeln (Rand links 54, rechts 14 von viewBox-Breite)
+    const vbW = svg.viewBox.baseVal.width || r.width;
+    pan.st = { x: ev.clientX, y: ev.clientY, from, to, pxPerMs: (r.width * (vbW - 68) / vbW) / (to - from), active: false, id: ev.pointerId };
+  });
+  el.addEventListener('pointermove', ev => {
+    const s = pan.st; if (!s || ev.pointerId !== s.id) return;
+    const dx = ev.clientX - s.x, dy = ev.clientY - s.y;
+    if (!s.active) {
+      if (Math.abs(dx) < 8 || Math.abs(dx) < Math.abs(dy)) return;
+      s.active = true;
+      try { el.setPointerCapture(ev.pointerId); } catch {}
+    }
+    const now = Math.max(Date.now(), toTs(isoToday())), span = s.to - s.from;
+    const minEnd = Math.min(now, pan.ctx.win.first + span);
+    let end = s.to - dx / s.pxPerMs;
+    end = Math.max(minEnd, Math.min(now, end));
+    ui.rangeEnd = now - end < 864e5 ? null : end;
+    if (!pan.raf) pan.raf = requestAnimationFrame(() => { pan.raf = 0; drawSportChart(pan.ctx.sp, pan.ctx.entries); });
+  });
+  const end = ev => {
+    const s = pan.st; if (!s || ev.pointerId !== s.id) return;
+    pan.st = null;
+    if (s.active) { try { el.releasePointerCapture(ev.pointerId); } catch {} }
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
 }
 
 document.addEventListener('pointerdown', e => {
@@ -1105,49 +1277,104 @@ function viewEntryDetail(entryId) {
   const d = e.data || {};
   const title = entryTitle(e, sp);
 
+  // Direkt-Bearbeiten: ein Teil (Datum, Disziplin, ein Feld oder die Routen) ist gerade offen
+  const editing = ui.inline && ui.inline.id === e.id ? ui.inline.part : null;
+  if (editing && (!form || form.id !== e.id || form.key !== 'inline')) form = { ...initForm(e), key: 'inline' };
+  if (editing) afterRender.push(() => { const i = $('.inline-edit input:not([type=file]), .inline-edit textarea, .inline-edit select'); if (i && editing !== 'routes') i.focus(); });
+  const doneBtn = '<button type="button" class="btn small primary inline-done" data-act="inlineDone">✓ Fertig</button>';
+  const kv = (part, label, valueHTML, full = false) => editing === part ? '' :
+    `<div class="kv editable ${full ? 'full' : ''}" data-edit="${esc(part)}" data-eid="${esc(e.id)}"><span class="kv-l">${esc(label)}</span><span class="kv-v">${valueHTML}</span></div>`;
+  const editBlock = inner => `<div class="kv full inline-edit">${inner}<div class="inline-bar">${doneBtn}</div></div>`;
+  const dash = '<span class="kv-empty">–</span>';
+  const showTags = sp.kind === 'routes' || (sp.tags || []).length > 0;
+
   const infoItems = [
-    `<div class="kv"><span class="kv-l">Datum</span><span class="kv-v">${fmtDateISO(e.date)}</span></div>`,
+    editing === 'date'
+      ? editBlock(`<label class="field"><span>Datum</span><input type="date" data-bind="formDate" value="${esc(form.date)}"></label>`)
+      : kv('date', 'Datum', fmtDateISO(e.date)),
+    ...(showTags ? [editing === 'tags'
+      ? editBlock(tagPickerHTML(sp))
+      : kv('tags', tagsLabel(sp), (e.tags || []).length ? e.tags.map(t => `<span class="tag">${esc(t)}</span>`).join(' ') : dash, true)] : []),
     ...(sp.fields || []).map(f => {
+      if (editing === 'f:' + f.key) return editBlock(fieldInputHTML(f, form.data, sp));
       let v = d[f.key];
-      if (v == null || v === '') return '';
+      if (v == null || v === '') return kv('f:' + f.key, f.label, dash, f.type === 'textarea');
       if (f.type === 'number') v = `${fmtNum(v)}${f.unit ? ' ' + f.unit : ''}`;
       if (f.type === 'grade') v = SCALES.convert(v, d[`${f.key}_scale`] || sc, sc);
-      return `<div class="kv ${f.type === 'textarea' ? 'full' : ''}"><span class="kv-l">${esc(f.label)}</span><span class="kv-v">${esc(v)}</span></div>`;
-    }).filter(Boolean),
+      return kv('f:' + f.key, f.label, esc(v), f.type === 'textarea');
+    }),
   ];
+
+  const routesHTML = editing === 'routes'
+    ? `<div class="inline-edit routes-edit">
+        <div class="routes-head"><span>Grad</span><span>Name</span><span>Art</span></div>
+        <div id="routeslist">${form.routes.map((r, i) => routeRowEditHTML(r, i, sp)).join('') || '<p class="empty">Noch keine Route.</p>'}</div>
+        <button type="button" class="btn add" data-act="addRoute">+ Route</button>
+        <div class="inline-bar">${doneBtn}</div>
+      </div>`
+    : `<div class="routes-view-list editable" data-edit="routes" data-eid="${esc(e.id)}">
+        ${(e.routes || []).length ? e.routes.map(r => {
+          const gr = routeDisplayGrade(r, sc);
+          return `<div class="route-view">
+            <span class="rv-grade">${esc(gr || '–')}</span>
+            <span class="rv-name">${esc(r.name || 'Ohne Namen')}</span>
+            <span class="rv-styles">${styleList(r).map(s => `<span class="tag">${esc(s)}</span>`).join('')}</span>
+          </div>`;
+        }).join('') : '<p class="empty">Keine Routen eingetragen.</p>'}
+      </div>`;
 
   return `${header(title, { back: `#/sport/${esc(sp.id)}` })}
   <main>
     ${e.photo ? `<div class="photo-lg tappable" data-photo="${esc(e.photo)}" data-act="openTitle" data-eid="${esc(e.id)}" aria-label="Galerie öffnen"></div>` : ''}
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
-      <div>
-        <span class="pill" style="margin:0;">${esc(sp.name)}</span>
-        ${(e.tags || []).map(t => `<span class="tag" style="margin-left:4px;">${esc(t)}</span>`).join('')}
-      </div>
-      <a class="btn small" href="#/entry/${esc(e.id)}?edit=1">Bearbeiten</a>
-    </div>
+    <span class="pill">${esc(sp.name)}</span>
 
     <div class="card-flat">
       <div class="kv-grid">${infoItems.join('')}</div>
     </div>
 
     ${sp.kind === 'routes' ? `<section>
-      <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${(e.routes || []).length})</h2>
-      <div class="routes-view-list">
-        ${(e.routes || []).length ? e.routes.map(r => {
-          const gr = routeDisplayGrade(r, sc);
-          return `<div class="route-view">
-            <span class="rv-grade">${esc(gr || '–')}</span>
-            <span class="rv-name">${esc(r.name || 'Ohne Namen')}</span>
-            ${r.style ? `<span class="tag">${esc(r.style)}</span>` : '<span></span>'}
-          </div>`;
-        }).join('') : '<p class="empty">Keine Routen eingetragen.</p>'}
-      </div>
+      <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${(editing === 'routes' ? form.routes : e.routes || []).length})</h2>
+      ${routesHTML}
     </section>` : ''}
 
     ${galSection(e.id)}
+
+    <div class="actions">
+      <button type="button" class="btn danger-outline" data-act="delEntry" data-id="${esc(e.id)}">Eintrag löschen</button>
+    </div>
   </main>`;
 }
+
+// Direkt bearbeiteten Teil in den Eintrag übernehmen
+function cleanRoutes(routes, sp) {
+  return (routes || []).filter(r => r.grade || (r.name || '').trim() || r.style).map(r => ({
+    grade: r.grade || '',
+    scale: r.scale || activeScale(sp),
+    name: (r.name || '').trim(),
+    style: r.style || '',
+  }));
+}
+function commitInline(rerender = true) {
+  const part = ui.inline?.part;
+  const e = ui.inline && entryById(ui.inline.id);
+  ui.inline = null; ui.mpOpen = null;
+  if (e && form && form.key === 'inline' && form.id === e.id) {
+    const sp = sportById(e.sportId);
+    const before = JSON.stringify([e.date, e.tags, e.data, e.routes]);
+    if (part === 'date') e.date = form.date || e.date;
+    else if (part === 'tags') e.tags = [...form.tags];
+    else if (part === 'routes') e.routes = cleanRoutes(form.routes, sp);
+    else if (part?.startsWith('f:')) {
+      const k = part.slice(2);
+      e.data = { ...(e.data || {}), [k]: form.data[k] };
+      if (`${k}_scale` in form.data) e.data[`${k}_scale`] = form.data[`${k}_scale`];
+    }
+    if (JSON.stringify([e.date, e.tags, e.data, e.routes]) !== before) { saveEntries(); toast('Gespeichert'); }
+  }
+  form = null;
+  if (rerender) { render(); reloadIfIdle(); }
+}
+function cancelInline() { ui.inline = null; ui.mpOpen = null; form = null; render(); }
 
 function initForm(existing, sportId) {
   const sp = sportById(existing ? existing.sportId : sportId) || state.sports[0];
@@ -1193,15 +1420,26 @@ function gradeSelectHTML(route, idx, sp) {
 
 function routeRowEditHTML(r, idx, sp) {
   const styles = sp.styles || [];
-  const row = `<div class="route-row" data-i="${idx}">
+  const sel = styleList(r);
+  const key = `style:${idx}`;
+  const open = ui.mpOpen === key;
+  const opts = [...new Set([...styles, ...sel])];
+  const row = `<div class="route-row ${open ? 'open' : ''}" data-i="${idx}">
     ${gradeSelectHTML(r, idx, sp)}
     <input class="r-name" data-bind="rName" data-i="${idx}" value="${esc(r.name || '')}" placeholder="Routenname">
-    <select class="r-style" data-bind="rStyle" data-i="${idx}" aria-label="Begehungsart">
-      <option value="">Art</option>
-      ${styles.map(st => `<option value="${esc(st)}" ${st === r.style ? 'selected' : ''}>${esc(st)}</option>`).join('')}
-    </select>
+    <button type="button" class="r-style mpick-btn ${sel.length ? '' : 'is-empty'}" data-act="mpToggle" data-mp="${key}" aria-expanded="${open}" aria-label="Begehungsart"><span>${esc(sel.length ? sel.join(', ') : 'Art')}</span></button>
+    ${open ? `<div class="r-style-list" role="group" aria-label="Begehungsart wählen">
+      ${opts.map(st => `<button type="button" class="chip ${sel.includes(st) ? 'on' : ''}" data-act="toggleStyle" data-i="${idx}" data-v="${esc(st)}">${esc(st)}</button>`).join('')}
+    </div>` : ''}
   </div>`;
   return swipeWrap(row, 'route', `data-i="${idx}"`);
+}
+
+// Gemeinsamer Block für Disziplin-/Tag-Auswahl (Neuer Eintrag und Direkt-Bearbeiten)
+function tagPickerHTML(sp) {
+  return `<div class="field tag-section"><span>${tagsLabel(sp)}</span>
+    ${multiPickHTML('tags', sp.tags || [], form.tags, { act: 'toggleTag' })}
+  </div>`;
 }
 
 function fieldInputHTML(f, d, sp) {
@@ -1215,7 +1453,7 @@ function fieldInputHTML(f, d, sp) {
       <div class="num-unit"><input inputmode="decimal" autocomplete="off" data-bind="fNum" data-k="${esc(f.key)}" value="${esc(val != null ? fmtNum(val) : '')}" placeholder="${esc(f.placeholder || '')}">${f.unit ? `<span class="unit">${esc(f.unit)}</span>` : ''}</div></label>`;
   }
   if (f.type === 'chips') {
-    const opts = f.options || [];
+    const opts = Array.isArray(f.options) ? f.options : String(f.options ?? '').split(',').map(x => x.trim()).filter(Boolean);
     return `<div class="field"><span>${esc(f.label)}</span>
       <div class="ranges" style="margin-bottom:0;">
         ${opts.map(o => `<button type="button" class="chip ${String(val ?? '') === o ? 'on' : ''}" data-act="setChipField" data-k="${esc(f.key)}" data-v="${esc(o)}">${esc(o)}</button>`).join('')}
@@ -1244,7 +1482,6 @@ function viewEntryForm(entryId, sportIdParam) {
   const sc = activeScale(sp);
   const fam = sp.scaleFamily ? SCALES.FAMILIES[sp.scaleFamily] : null;
   const scShort = fam?.scales.find(s => s.key === sc)?.short || '';
-  const availableTags = (sp.tags || []).filter(t => !form.tags.includes(t));
   const showTagEditor = sp.kind === 'routes' || (sp.tags || []).length > 0;
   const backHref = existing ? `#/entry/${esc(existing.id)}` : `#/sport/${esc(sp.id)}`;
 
@@ -1257,20 +1494,7 @@ function viewEntryForm(entryId, sportIdParam) {
         <input type="date" data-bind="formDate" value="${esc(form.date)}">
       </label>
 
-      ${showTagEditor ? `<div class="tag-section">
-        <span>Disziplin-Tags</span>
-        <div class="tag-box" id="tagbox">
-          ${form.tags.length ? form.tags.map(t => `<span class="tag-chip">${esc(t)}<button type="button" class="tag-x" data-act="remTag" data-t="${esc(t)}" aria-label="${esc(t)} entfernen">×</button></span>`).join('')
-            : '<span class="muted" style="font-size:14px;">Keine Tags ausgewählt</span>'}
-        </div>
-        <div class="tag-add">
-          ${availableTags.map(t => `<button type="button" class="chip" data-act="addTag" data-t="${esc(t)}">+ ${esc(t)}</button>`).join('')}
-        </div>
-        <div class="tag-custom">
-          <input type="text" placeholder="Eigenes Tag…" data-bind="customTagText" value="${esc(ui.customTagText)}">
-          <button type="button" class="btn small" data-act="addCustomTag">Hinzufügen</button>
-        </div>
-      </div>` : ''}
+      ${showTagEditor ? tagPickerHTML(sp) : ''}
 
       ${(sp.fields || []).map(f => fieldInputHTML(f, form.data, sp)).join('')}
     </div>
@@ -1319,7 +1543,7 @@ function viewNewSport() {
   <main>
     <div class="card-flat">
       <label class="field"><span>Name der Sportart</span>
-        <input type="text" data-bind="sbName" value="${esc(b.name)}" placeholder="z. B. Klettersteig, Trailrunning">
+        <input type="text" data-bind="sbName" value="${esc(b.name)}">
       </label>
       <label class="check-inline">
         <input type="checkbox" data-bind="sbDiff" ${b.withDifficulty ? 'checked' : ''}>
@@ -1327,7 +1551,7 @@ function viewNewSport() {
       </label>
       ${b.withDifficulty ? `<label class="field"><span>Schwierigkeitsskala</span>
         <select data-bind="sbFamily">
-          <option value="rope" ${b.scaleFamily === 'rope' ? 'selected' : ''}>Seilklettern (UIAA / Franz. / YDS / Norw. / Brit.)</option>
+          <option value="rope" ${b.scaleFamily === 'rope' ? 'selected' : ''}>Seilklettern (UIAA / Franz. / YDS / Norw.)</option>
           <option value="boulder" ${b.scaleFamily === 'boulder' ? 'selected' : ''}>Bouldern (Fontainebleau / V-Skala)</option>
           <option value="ice" ${b.scaleFamily === 'ice' ? 'selected' : ''}>Eisklettern (WI-Skala)</option>
         </select>
@@ -1348,8 +1572,8 @@ function viewNewSport() {
             </select>
           </div>
           <div class="builder-extra">
-            ${f.type === 'number' ? `<input type="text" placeholder="Einheit (z. B. hm, km, m)" data-bind="sbFUnit" data-i="${i}" value="${esc(f.unit || '')}">` : ''}
-            ${f.type === 'chips' ? `<input type="text" placeholder="Werte mit Komma (z. B. A, B, C)" data-bind="sbFOpts" data-i="${i}" value="${esc(f.options || '')}">` : ''}
+            ${f.type === 'number' ? `<input type="text" placeholder="Einheit" data-bind="sbFUnit" data-i="${i}" value="${esc(f.unit || '')}">` : ''}
+            ${f.type === 'chips' ? `<input type="text" placeholder="Werte, mit Komma getrennt" data-bind="sbFOpts" data-i="${i}" value="${esc(f.options || '')}">` : ''}
             <button type="button" class="btn small danger-outline" data-act="sbRemField" data-i="${i}" style="margin-left:auto;">Entfernen</button>
           </div>
         </div>`).join('')}
@@ -1391,15 +1615,19 @@ function helpContent() {
         'Die Schwierigkeitsskala stellst du direkt auf der Karte um – alle Einträge im Graph und in der Liste rechnen sich sofort um.',
         'Über die Chips filterst du nach Disziplin, Begehungsart und Zeitraum.',
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet den Eintrag.',
+        'Bei 3 Monaten bis 2 Jahren verschiebst du den Zeitraum, indem du im Diagramm seitlich wischst. „Bis heute“ springt zurück.',
       ] : []),
+      'Rechts neben der Liste ist eine Zeitleiste: gedrückt halten zeigt das Datum, nach oben oder unten ziehen springt schnell durch die Einträge.',
       'Nach links wischen über einen Eintrag → „Löschen“.',
     ])];
   }
   if (p[0] === 'entry') {
     return ['Du befindest dich auf der <b>Eintrags-Seite</b>.', li([
       'Alle Felder sind optional (keine Muss-Felder).',
-      'Beim Klettern und Bouldern wählst du Disziplin-Tags (Box mit × zum Entfernen) und tickst darunter beliebig viele Routen schnell untereinander.',
-      'Unter „Fotos & Videos“ kannst du Bilder oder Videos hinzufügen und per ★ ein Hauptbild für die Listen wählen.',
+      'Beim Klettern und Bouldern wählst du die Disziplin im Auswahlfeld – mehrere gleichzeitig sind möglich. Darunter tickst du beliebig viele Routen schnell untereinander.',
+      'Unter „Art“ kannst du pro Route mehrere Begehungsarten antippen, z. B. Vorstieg und Rotpunkt.',
+      'In einem gespeicherten Eintrag bearbeitest du ein Feld direkt per Doppeltipp darauf. „✓ Fertig“ oder Tippen daneben speichert, Esc bricht ab.',
+      'Unter „Fotos & Videos“ kannst du Bilder oder Videos hinzufügen. Ein Foto antippen und „★ Als Hauptbild“ wählen setzt das Bild für die Listen.',
     ])];
   }
   if (p[0] === 'new-sport') {
@@ -1411,6 +1639,7 @@ function helpContent() {
   if (p[0] === 'fb') {
     return ['Du befindest dich im <b>Feedback-Bereich</b>.', li([
       'Hier sammelst du Ideen und Hinweise zur App; beim Sichern landen sie im Blatt „Feedback“ der Excel-Datei.',
+      'Statt zu tippen kannst du mit dem Mikrofon-Symbol der iPhone-Tastatur diktieren – der Text landet direkt im Feld.',
     ])];
   }
   return ['Du befindest dich auf der <b>Startseite</b>.', li([
@@ -1470,25 +1699,29 @@ const ACTIONS = {
     else ui.filterStyles = [...ui.filterStyles, v];
     render();
   },
-  range(el) { ui.range = el.dataset.r; render(); },
+  range(el) { ui.range = el.dataset.r; ui.rangeEnd = null; render(); },
+  rangeNow() { ui.rangeEnd = null; render(); },
   openEntry(el) { if (el.dataset.id) go(`#/entry/${el.dataset.id}`); },
 
   // Eintragsformular
-  addTag(el) {
-    const t = el.dataset.t;
-    if (form && t && !form.tags.includes(t)) { form.tags.push(t); render(); }
-  },
-  remTag(el) {
-    const t = el.dataset.t;
-    if (form) { form.tags = form.tags.filter(x => x !== t); render(); }
-  },
-  addCustomTag() {
-    const t = ui.customTagText.trim();
+  inlineDone() { commitInline(); },
+  mpToggle(el) { ui.mpOpen = ui.mpOpen === el.dataset.mp ? null : el.dataset.mp; render(); },
+  toggleTag(el) {
+    const t = el.dataset.v;
     if (!form || !t) return;
-    if (!form.tags.includes(t)) form.tags.push(t);
     const sp = sportById(form.sportId);
-    if (sp && !sp.tags.includes(t)) { sp.tags.push(t); saveSports(); }
-    ui.customTagText = '';
+    const on = form.tags.includes(t) ? form.tags.filter(x => x !== t) : [...form.tags, t];
+    const order = sp?.tags || [];
+    form.tags = on.sort((a, b) => (order.indexOf(a) + 1 || 999) - (order.indexOf(b) + 1 || 999));
+    render();
+  },
+  toggleStyle(el) {
+    const r = form?.routes[+el.dataset.i]; if (!r) return;
+    const v = el.dataset.v;
+    const cur = styleList(r);
+    const next = cur.includes(v) ? cur.filter(x => x !== v) : [...cur, v];
+    const order = sportById(form.sportId)?.styles || [];
+    r.style = next.sort((a, b) => (order.indexOf(a) + 1 || 999) - (order.indexOf(b) + 1 || 999)).join(', ');
     render();
   },
   setChipField(el) {
@@ -1511,12 +1744,7 @@ const ACTIONS = {
     if (!form) return;
     const sp = sportById(form.sportId); if (!sp) return;
     // Leere Routen ohne Grad, Name und Stil herausfiltern
-    const routes = (form.routes || []).filter(r => r.grade || (r.name || '').trim() || r.style).map(r => ({
-      grade: r.grade || '',
-      scale: r.scale || activeScale(sp),
-      name: (r.name || '').trim(),
-      style: r.style || '',
-    }));
+    const routes = cleanRoutes(form.routes, sp);
     const existing = !form.isNew ? entryById(form.id) : null;
     if (existing) {
       existing.date = form.date || isoToday();
@@ -1638,12 +1866,12 @@ const ACTIONS = {
   // Feedback
   openFb() { if (route().parts[0] !== 'fb') ui.fbFrom = { hash: location.hash || '#/', page: pageLabel() }; go('#/fb'); },
   saveFb() {
-    const title = (fbForm.title || '').trim();
-    if (!title) return alert('Bitte eine Überschrift eingeben.');
+    const text = (fbForm.text || '').trim();
+    if (!text) return alert('Bitte eine Beschreibung eingeben.');
     const list = feedbackList();
     const f = fbForm.id && list.find(x => x.id === fbForm.id);
-    if (f) { f.title = title; f.text = (fbForm.text || '').trim(); }
-    else { const now = new Date(); list.push({ id: uid(), date: isoToday(), time: hhmm(now), page: fbForm.page, title, text: (fbForm.text || '').trim() }); }
+    if (f) { delete f.title; f.text = text; }
+    else { const now = new Date(); list.push({ id: uid(), date: isoToday(), time: hhmm(now), page: fbForm.page, text }); }
     saveFeedback(list); fbForm = null; toast('Feedback gespeichert'); go('#/fb');
   },
   delFb() {
@@ -1683,15 +1911,20 @@ const ACTIONS = {
 
 const BIND = {
   homeSportSearch(el) { ui.homeSportSearch = el.value; $('#sportlist').innerHTML = homeSportsHTML(); },
-  sportSearch(el) { ui.sportSearch = el.value; render(); },
+  sportSearch(el) {
+    // Seite neu aufbauen, aber Suchfeld mit Tastatur und Cursor erhalten
+    ui.sportSearch = el.value;
+    const pos = el.selectionStart;
+    render();
+    const s = $('.search[data-bind=sportSearch]');
+    if (s) { s.focus({ preventScroll: true }); try { s.setSelectionRange(pos, pos); } catch {} }
+  },
   formDate(el) { if (form) form.date = el.value; },
-  customTagText(el) { ui.customTagText = el.value; },
   fVal(el) { if (form) form.data[el.dataset.k] = el.value; },
   fNum(el) { if (form) form.data[el.dataset.k] = parseNum(el.value); },
   fGrade(el) { if (form) { form.data[el.dataset.k] = el.value; form.data[`${el.dataset.k}_scale`] = el.dataset.sc; } },
   rGrade(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) { r.grade = el.value; r.scale = el.dataset.sc || activeScale(sportById(form.sportId)); } } },
   rName(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) r.name = el.value; } },
-  rStyle(el) { if (form) { const r = form.routes[+el.dataset.i]; if (r) r.style = el.value; } },
   sbName(el) { if (sportBuilder) sportBuilder.name = el.value; },
   sbDiff(el) { if (sportBuilder) { sportBuilder.withDifficulty = el.checked; render(); } },
   sbFamily(el) { if (sportBuilder) sportBuilder.scaleFamily = el.value; },
@@ -1712,6 +1945,17 @@ const BIND = {
   },
 };
 
+// Offene Auswahl schließen, wenn daneben getippt wird (nur DOM, damit Eingabefelder den Fokus behalten)
+document.addEventListener('click', e => {
+  if (!ui.mpOpen || e.target.closest('.mpick, .route-row.open')) return;
+  ui.mpOpen = null;
+  $$('.mpick.open, .route-row.open').forEach(m => {
+    m.classList.remove('open');
+    m.querySelector('.mpick-list, .r-style-list')?.remove();
+    m.querySelector('[aria-expanded]')?.setAttribute('aria-expanded', 'false');
+  });
+}, true);
+
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
@@ -1721,18 +1965,34 @@ document.addEventListener('click', e => {
   fn(el, e);
 });
 const onBind = e => { const el = e.target; const b = el.dataset && el.dataset.bind; if (b && BIND[b]) BIND[b](el, e); };
-document.addEventListener('input', e => { if (e.target.type !== 'file') onBind(e); });
+// Auswahllisten und Checkboxen nur über „change“, sonst würden sie doppelt verarbeitet
+document.addEventListener('input', e => { const t = e.target; if (t.type !== 'file' && t.type !== 'checkbox' && t.type !== 'radio' && t.tagName !== 'SELECT') onBind(e); });
 document.addEventListener('change', e => {
   if (e.target.type === 'file' || e.target.type === 'checkbox' || e.target.type === 'radio' || e.target.tagName === 'SELECT') onBind(e);
 });
 
-// Doppeltipp zum Umbenennen einer Sportart
+// Direkt-Bearbeiten: Tippen außerhalb des offenen Felds speichert es
+document.addEventListener('click', e => {
+  if (!ui.inline || e.target.closest('.inline-edit, .viewer, .sheet, .backdrop, header.top')) return;
+  commitInline();
+});
+
+// Doppeltipp: Sportart umbenennen bzw. Feld eines Eintrags direkt bearbeiten
 let lastTap = { key: '', t: 0 };
 document.addEventListener('click', e => {
-  const h = e.target.closest('[data-rename]'); if (!h) return;
-  const now = Date.now(), key = h.dataset.rename;
-  if (lastTap.key === key && now - lastTap.t < 450) { lastTap = { key: '', t: 0 }; ui.rename = key; render(); }
-  else lastTap = { key, t: now };
+  const h = e.target.closest('[data-rename], [data-edit]'); if (!h) return;
+  const now = Date.now(), key = h.dataset.rename ? 'r|' + h.dataset.rename : `e|${h.dataset.eid}|${h.dataset.edit}`;
+  if (lastTap.key === key && now - lastTap.t < 450) {
+    lastTap = { key: '', t: 0 };
+    if (h.dataset.rename) ui.rename = h.dataset.rename;
+    else { ui.inline = { id: h.dataset.eid, part: h.dataset.edit }; ui.mpOpen = h.dataset.edit === 'tags' ? 'tags' : null; form = null; }
+    render();
+  } else lastTap = { key, t: now };
+});
+document.addEventListener('keydown', e => {
+  if (!ui.inline || !e.target.closest?.('.inline-edit')) return;
+  if (e.key === 'Escape') cancelInline();
+  else if (e.key === 'Enter' && e.target.tagName === 'INPUT' && !e.target.closest('.route-row')) { e.preventDefault(); e.target.dispatchEvent(new Event('input', { bubbles: true })); commitInline(); }
 });
 function finishRename(inp, save) {
   if (!ui.rename) return;
@@ -1811,6 +2071,8 @@ document.addEventListener('touchstart', e => { if (e.touches.length === 1) swipe
 document.addEventListener('touchmove', e => swipeMove(e, e.touches[0].clientX, e.touches[0].clientY), { passive: false });
 document.addEventListener('touchend', swipeEnd, { passive: false });
 document.addEventListener('touchcancel', () => { sw = null; });
+// iOS: Pinch-Zoom der ganzen App verhindern (Safari ignoriert user-scalable)
+['gesturestart', 'gesturechange'].forEach(t => document.addEventListener(t, e => e.preventDefault(), { passive: false }));
 document.addEventListener('mousedown', e => { if (e.button === 0) swipeStart(e.target, e.clientX, e.clientY); });
 document.addEventListener('mousemove', e => { if (e.buttons & 1) swipeMove(e, e.clientX, e.clientY); });
 document.addEventListener('mouseup', swipeEnd);
@@ -1821,11 +2083,13 @@ document.addEventListener('click', e => {
 }, true);
 
 window.addEventListener('hashchange', () => {
-  ui.addPicker = false; ui.sync = false; ui.help = false;
+  if (ui.inline) commitInline(false);
+  ui.addPicker = false; ui.sync = false; ui.help = false; ui.mpOpen = null;
   if (ui.rename && !location.hash.includes(ui.rename.split(':')[1])) ui.rename = null;
   if (viewer) { viewer = null; renderViewer(); }
   window.scrollTo(0, 0);
   render();
+  reloadIfIdle();
 });
 let resizeT;
 window.addEventListener('resize', () => {
@@ -1842,6 +2106,33 @@ window.addEventListener('resize', () => {
 // =====================================================================
 // Start
 // =====================================================================
+let pendingReload = false, reloading = false;
+function reloadIfIdle() {
+  if (!pendingReload || reloading || form || sportBuilder || fbForm || ui.inline || ui.rename) return;
+  reloading = true;
+  location.reload();
+}
+
+// Gespeicherte Daten an neue App-Versionen anpassen (ohne „Nicht gesichert“ auszulösen)
+function migrate() {
+  let sportsChanged = false, entriesChanged = false;
+  for (const sp of state.sports) {
+    if (sp.scale === 'uk') { sp.scale = SCALES.FAMILIES.rope.defaultScale; sportsChanged = true; }
+    for (const f of sp.fields || []) {
+      if (/^z\.\s?B\./i.test(f.placeholder || '')) { delete f.placeholder; sportsChanged = true; }
+    }
+  }
+  for (const e of state.entries) {
+    for (const r of e.routes || []) {
+      if (r.scale === 'uk') { r.grade = SCALES.convert(r.grade, 'uk', 'uiaa'); r.scale = 'uiaa'; entriesChanged = true; }
+    }
+  }
+  if (sportsChanged) saveJSON(LS.sports, state.sports);
+  if (entriesChanged) saveJSON(LS.entries, state.entries);
+  const fb = feedbackList();
+  if (fb.some(f => 'title' in f)) saveJSON(LS.feedback, fb.map(f => { const { title, ...rest } = f; return { ...rest, text: fbText(f) }; }));
+}
+
 function init() {
   if (typeof XLSX === 'undefined') {
     $('#app').innerHTML = `<main class="login"><h1>Tourenbuch</h1><p>Die Excel-Bibliothek konnte nicht geladen werden. Bitte die App einmal mit Internetverbindung öffnen.</p></main>`;
@@ -1857,14 +2148,15 @@ function init() {
     state.sports = loadJSON(LS.sports, []);
     state.entries = loadJSON(LS.entries, []);
   }
+  migrate();
   render();
 
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     const hadSW = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
-    let reloaded = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadSW && !reloaded) { reloaded = true; location.reload(); } });
+    // Neue Version: sofort neu laden – außer es wird gerade etwas eingegeben, dann beim nächsten Seitenwechsel
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadSW) { pendingReload = true; reloadIfIdle(); } });
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {}); });
   }
 }

@@ -91,7 +91,6 @@ const SCALES = (() => {
         { key: 'fr',   label: 'Französisch', short: 'Franz.' },
         { key: 'yds',  label: 'YDS (USA)', short: 'YDS' },
         { key: 'nor',  label: 'Norwegisch', short: 'Norw.' },
-        { key: 'uk',   label: 'Britisch', short: 'Brit.' },
       ],
     },
     boulder: {

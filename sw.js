@@ -1,5 +1,5 @@
 // Service Worker: App offline verfügbar machen
-const VERSION = 'tb-v2';
+const VERSION = 'tb-v3';
 const SHELL = ['./', 'index.html', 'style.css', 'scales.js', 'seed.js', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 const XLSX_CDN = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
 
@@ -24,11 +24,18 @@ self.addEventListener('fetch', e => {
     return;
   }
   if (url.origin !== location.origin) return;
-  // Netzwerk zuerst (für Updates), sonst Cache
-  e.respondWith(
-    fetch(new Request(e.request.url, { cache: 'no-cache', credentials: 'same-origin' })).then(res => {
-      if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(e.request, copy)); }
-      return res;
-    }).catch(() => caches.match(e.request, { ignoreSearch: true }).then(r => r || caches.match('./')))
-  );
+  // Netzwerk zuerst (für Updates), bei schwachem Netz nach 3 s den Cache nehmen
+  const net = fetch(new Request(e.request.url, { cache: 'no-cache', credentials: 'same-origin' })).then(res => {
+    if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(e.request, copy)); }
+    return res;
+  });
+  const fromCache = () => caches.match(e.request, { ignoreSearch: true })
+    .then(r => r || (e.request.mode === 'navigate' ? caches.match('./') : undefined));
+  e.respondWith(new Promise(resolve => {
+    let done = false;
+    const finish = r => { if (!done && r) { done = true; resolve(r); } };
+    const timer = setTimeout(() => fromCache().then(finish), 3000);
+    net.then(r => { clearTimeout(timer); finish(r); })
+      .catch(() => { clearTimeout(timer); fromCache().then(r => r ? finish(r) : finish(Response.error())); });
+  }));
 });
