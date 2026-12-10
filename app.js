@@ -1705,7 +1705,11 @@ function helpContent() {
         'Über die Chips filterst du nach einer Disziplin und einer Begehungsart; nochmal antippen zeigt wieder alle. Mit dem Schieberegler „Zeitraum“ wählst du zwischen dem letzten Monat (rechts) und allen Touren (ganz links).',
         ...(sp?.kind === 'routes' ? ['Der Umschalter über dem Diagramm wechselt zwischen „Schwerste Route“ (schwerste Route je Tag) und „Routen gesamt“ (Anzahl gekletterter Routen über die Zeit).'] : []),
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
-      ...(sp?.styles?.includes('Rotpunkt') ? ['Die Kachel „Schwerste Route“ zählt nur Rotpunkt- und Vorstieg-Begehungen draußen (ohne Indoor). Auch „Schwerste je Disziplin“ zählt nur Rotpunkt und Vorstieg; die Kachel „Indoor“ zeigt die schwerste in der Halle. Darunter steht die schwerste Route je Begehungsart.'] : []),
+      ...(sp?.styles?.includes('Rotpunkt') ? [
+        '<b>Schwerste Route</b> zählt nur Routen draußen (Touren ohne Disziplin „Indoor“) mit Begehungsart Rotpunkt oder Vorstieg. Routen ohne Begehungsart oder mit Onsight, Flash, Toprope oder Projekt zählen dort nicht.',
+        '<b>Schwerste je Disziplin</b> zählt ebenfalls nur Rotpunkt und Vorstieg: Sportklettern, Alpin und Trad nur draußen, die Kachel „Indoor“ zeigt die schwerste Route in der Halle.',
+        '<b>Schwerste je Begehungsart</b> zeigt für jede Begehungsart die schwerste Route – hier zählen draußen und Halle.',
+      ] : []),
       ] : []),
       'Links neben der Tourenliste ist eine Zeitleiste: den Griff anfassen und ziehen springt schnell durch die Touren, Monat und Datum erscheinen groß in der Mitte. Antippen der Leiste springt direkt an die Stelle.',
       'Nach links wischen über eine Tour → „Löschen“.',
