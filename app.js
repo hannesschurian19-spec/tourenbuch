@@ -1405,7 +1405,12 @@ function viewEntryDetail(entryId) {
     <span class="pill">${esc(sp.name)}</span>
     ${infoBox}
     ${sp.kind === 'routes' ? `<section>
-      <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${(editing === 'routes' ? form.routes : e.routes || []).length})</h2>
+      <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${(editing === 'routes' ? form.routes : e.routes || []).length})${(() => {
+        // Skala, in der die Grade gerade angezeigt werden
+        const k = editing === 'routes' ? form.scale : sc;
+        const lbl = SCALES.FAMILIES[sp.scaleFamily]?.scales.find(s => s.key === k)?.label;
+        return lbl ? ` · ${esc(lbl)}` : '';
+      })()}</h2>
       ${routesBox}
     </section>` : ''}
     ${galSection(e.id)}
