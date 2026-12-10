@@ -197,6 +197,7 @@ input::placeholder, textarea::placeholder { color: var(--ghost); opacity: 1; }
 /* Routenzeilen in der Box: ohne eigenen Rahmen, damit der Name mehr Platz hat */
 .card-flat .route-row { padding: 0; border: 0; background: transparent; grid-template-columns: 76px 1fr 104px; }
 .card-flat .routes-head { grid-template-columns: 76px 1fr 104px; padding: 0 0 6px; }
+.route-row.no-style, .routes-head.no-style, .card-flat .route-row.no-style, .card-flat .routes-head.no-style { grid-template-columns: 82px 1fr; }
 .card-flat .swipe[data-kind=route] { border-radius: 8px; }
 
 /* Tour direkt bearbeiten (Doppeltipp auf eine Box) */

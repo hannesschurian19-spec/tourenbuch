@@ -1443,7 +1443,7 @@ function routesEditorHTML(sp) {
       <div class="seg-switch" role="group" aria-label="Skala der Routen">
         ${fam.scales.map(s => `<button type="button" class="${form.scale === s.key ? 'on' : ''}" data-act="setFormScale" data-sc="${esc(s.key)}">${esc(s.short)}</button>`).join('')}
       </div></div>` : ''}
-    <div class="routes-head"><span>Grad</span><span>Name</span><span>Art</span></div>
+    <div class="routes-head ${(sp.styles || []).length ? '' : 'no-style'}"><span>Grad</span><span>Name</span>${(sp.styles || []).length ? '<span>Art</span>' : ''}</div>
     <div id="routeslist">${form.routes.map((r, i) => routeRowEditHTML(r, i, sp)).join('') || '<p class="empty">Noch keine Route.</p>'}</div>
     <button type="button" class="btn add" data-act="addRoute">+ Route</button>`;
 }
@@ -1532,14 +1532,15 @@ function gradeSelectHTML(route, idx, sp) {
 function routeRowEditHTML(r, idx, sp) {
   const styles = sp.styles || [];
   const cur = r.style || '';
-  const row = `<div class="route-row" data-i="${idx}">
+  // Sportarten ohne Begehungsarten (z. B. Bouldern): keine Spalte „Art“
+  const row = `<div class="route-row ${styles.length ? '' : 'no-style'}" data-i="${idx}">
     ${gradeSelectHTML(r, idx, sp)}
-    <input class="r-name" data-bind="rName" data-i="${idx}" value="${esc(r.name || '')}" placeholder="Routenname">
-    <select class="r-style" data-bind="rStyle" data-i="${idx}" aria-label="Begehungsart">
+    <input class="r-name" data-bind="rName" data-i="${idx}" value="${esc(r.name || '')}" placeholder="${sp.id === 'bouldern' ? 'Bouldername' : 'Routenname'}">
+    ${styles.length ? `<select class="r-style" data-bind="rStyle" data-i="${idx}" aria-label="Begehungsart">
       <option value="">Art</option>
       ${cur && !styles.includes(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}</option>` : ''}
       ${styles.map(st => `<option value="${esc(st)}" ${st === cur ? 'selected' : ''}>${esc(st)}</option>`).join('')}
-    </select>
+    </select>` : ''}
   </div>`;
   return swipeWrap(row, 'route', `data-i="${idx}"`);
 }
@@ -2222,6 +2223,8 @@ function migrate() {
   let sportsChanged = false, entriesChanged = false;
   for (const sp of state.sports) {
     if (sp.scale === 'uk') { sp.scale = SCALES.FAMILIES.rope.defaultScale; sportsChanged = true; }
+    // Bouldern hat keine Begehungsarten mehr
+    if (sp.id === 'bouldern' && (sp.styles || []).join(',') === 'Flash,Top,Projekt') { sp.styles = []; sportsChanged = true; }
     for (const f of sp.fields || []) {
       if (/^z\.\s?B\.|^optional$/i.test(f.placeholder || '')) { delete f.placeholder; sportsChanged = true; }
     }

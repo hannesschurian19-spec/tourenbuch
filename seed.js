@@ -30,7 +30,7 @@ const DEFAULT_SPORTS = [
     scaleFamily: 'boulder',
     scale: 'fb',
     tags: ['Outdoor', 'Indoor', 'Fels', 'Board'],
-    styles: ['Flash', 'Top', 'Projekt'],
+    styles: [], // beim Bouldern keine Begehungsarten
     showChart: true,
     created: '2025-09-13',
     fields: [
