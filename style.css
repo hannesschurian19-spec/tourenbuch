@@ -374,6 +374,16 @@ body.viewer-open { overflow: hidden; }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .sheet-list { overflow-y: auto; flex: 1; min-height: 80px; }
 .sheet-note { margin: 0 0 10px; font-size: 14px; }
+
+/* Umrechnungstabelle der Schwierigkeitsskalen */
+.label-row { display: flex; align-items: center; justify-content: space-between; }
+.link-btn { background: none; border: 0; padding: 2px 0; color: var(--accent); font: inherit; font-size: 12px; cursor: pointer; }
+.conv-wrap { overflow-y: auto; flex: 1; min-height: 80px; }
+.conv { width: 100%; border-collapse: collapse; font-size: 15px; font-variant-numeric: tabular-nums; }
+.conv th { position: sticky; top: 0; background: var(--bg); font-size: 12px; font-weight: 600; color: var(--muted); padding: 6px 4px; text-align: center; border-bottom: 1px solid var(--line); }
+.conv td { padding: 7px 4px; text-align: center; border-bottom: 1px solid var(--line); }
+.conv .on { color: var(--accent); font-weight: 600; }
+.conv tbody tr:nth-child(even) td { background: var(--surface); }
 .sheet.help { display: block; overflow-y: auto; font-size: 15px; line-height: 1.45; }
 .sheet.help .sheet-head { position: sticky; top: -12px; background: var(--bg); padding-top: 4px; }
 .sheet.help p { margin: 0 0 10px; }

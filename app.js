@@ -744,7 +744,8 @@ function render() {
   if (p[0] !== 'new-sport') sportBuilder = null;
   openSwipe = null; sw = null;
 
-  app.innerHTML = html + (ui.addPicker ? viewAddPicker() : '') + (ui.sync ? viewSync() : '') + (ui.help ? viewHelp() : '');
+  if (p[0] !== 'sport') ui.convTable = null;
+  app.innerHTML = html + (ui.addPicker ? viewAddPicker() : '') + (ui.convTable ? viewConvTable() : '') + (ui.sync ? viewSync() : '') + (ui.help ? viewHelp() : '');
   loadPhotos(app);
   if (ui.help) afterRender.push(showVersion);
   afterRender.forEach(fn => fn());
@@ -836,6 +837,22 @@ function viewHome() {
       <a class="btn add" href="#/new-sport">+ Sportart</a>
     </section>
   </main>`;
+}
+
+// Umrechnungstabelle aller Skalen einer Familie (Klettern: UIAA/Franz./YDS/Norw., Bouldern: Fb/V)
+function viewConvTable() {
+  const sp = sportById(ui.convTable);
+  const fam = sp && SCALES.FAMILIES[sp.scaleFamily];
+  if (!fam) return '';
+  const sc = activeScale(sp);
+  return `<div class="backdrop" data-act="closeConv"></div>
+  <div class="sheet conv-sheet" role="dialog" aria-label="Umrechnungstabelle">
+    <div class="sheet-head"><h3>Umrechnung</h3><button class="icon-btn" data-act="closeConv" aria-label="Schließen">✕</button></div>
+    <div class="conv-wrap"><table class="conv">
+      <thead><tr>${fam.scales.map(s => `<th class="${s.key === sc ? 'on' : ''}">${esc(s.short)}</th>`).join('')}</tr></thead>
+      <tbody>${fam.ladder.map(r => `<tr>${fam.scales.map(s => `<td class="${s.key === sc ? 'on' : ''}">${esc(r[s.key] || '')}</td>`).join('')}</tr>`).join('')}</tbody>
+    </table></div>
+  </div>`;
 }
 
 function viewAddPicker() {
@@ -948,7 +965,7 @@ function viewSport(sportId) {
 
     ${hasChart ? `<section class="charts">
       ${fam && fam.scales.length > 1 ? `
-        <div class="filter-label">Schwierigkeitsskala</div>
+        <div class="filter-label label-row">Schwierigkeitsskala<button type="button" class="link-btn" data-act="openConv" data-sp="${esc(sp.id)}">Umrechnung</button></div>
         <div class="seg-switch" role="group" aria-label="Schwierigkeitsskala">
           ${fam.scales.map(s => `<button class="${sc === s.key ? 'on' : ''}" data-act="setScale" data-sp="${esc(sp.id)}" data-sc="${esc(s.key)}">${esc(s.short)}</button>`).join('')}
         </div>` : ''}
@@ -1702,6 +1719,7 @@ function helpContent() {
       '„+ Tour“ erfasst direkt eine neue Tour für diese Sportart.',
       ...(sportHasChart(sp) ? [
         'Die Schwierigkeitsskala stellst du direkt auf der Karte um – alle Touren im Diagramm, in den Kacheln und in der Liste werden umgerechnet angezeigt, egal in welcher Skala sie eingetragen wurden.',
+        '„Umrechnung“ rechts neben „Schwierigkeitsskala“ öffnet eine Tabelle, in der du siehst, welcher Grad welchem in den anderen Skalen entspricht. Die gerade gewählte Skala ist farbig.',
         'Über die Chips filterst du nach einer Disziplin und einer Begehungsart; nochmal antippen zeigt wieder alle. Mit dem Schieberegler „Zeitraum“ wählst du zwischen dem letzten Monat (rechts) und allen Touren (ganz links).',
         ...(sp?.kind === 'routes' ? ['Der Umschalter über dem Diagramm wechselt zwischen „Schwerste Route“ (schwerste Route je Tag) und „Routen gesamt“ (Anzahl gekletterter Routen über die Zeit).'] : []),
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
@@ -1793,6 +1811,8 @@ const ACTIONS = {
     ui.filterStyles = !v || ui.filterStyles.includes(v) ? [] : [v];
     render();
   },
+  openConv(el) { ui.convTable = el.dataset.sp; render(); },
+  closeConv() { ui.convTable = null; render(); },
   chartMode(el) {
     ui.chartMode = el.dataset.m;
     render();
