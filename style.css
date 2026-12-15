@@ -1,4 +1,4 @@
-:root {
+﻿:root {
   color-scheme: light dark;
   --bg: #f6f6f4; --surface: #ffffff; --surface-2: #efefec;
   --text: #191919; --muted: #666666; --line: #e2e2de; --ghost: #a3a3a3;
@@ -374,6 +374,17 @@ body.viewer-open { overflow: hidden; }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .sheet-list { overflow-y: auto; flex: 1; min-height: 80px; }
 .sheet-note { margin: 0 0 10px; font-size: 14px; }
+
+/* Lawinenregion: Auswahl im Formular und Liste mit Suche */
+.ava-row { display: flex; gap: 8px; align-items: stretch; }
+.ava-row .btn.small { min-height: 46px; }
+.ava-pick { flex: 1; min-width: 0; min-height: 46px; text-align: left; padding: 0 12px; font: inherit; font-size: 16px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ava-pick.is-empty { color: var(--muted); }
+.ava-search { width: 100%; min-height: 44px; padding: 0 12px; font: inherit; font-size: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); margin-bottom: 8px; }
+.ava-list { overflow-y: auto; flex: 1; min-height: 120px; }
+.ava-item { display: flex; justify-content: space-between; gap: 10px; width: 100%; padding: 12px 4px; font: inherit; font-size: 16px; text-align: left; color: var(--text); background: none; border: 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+.ava-item .muted { font-size: 13px; flex: none; }
+.ava-empty { margin: 10px 4px; }
 
 /* Umrechnungstabelle der Schwierigkeitsskalen */
 .label-row { display: flex; align-items: center; justify-content: space-between; }

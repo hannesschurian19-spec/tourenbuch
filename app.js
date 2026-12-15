@@ -746,7 +746,8 @@ function render() {
   openSwipe = null; sw = null;
 
   if (p[0] !== 'sport') ui.convTable = null;
-  app.innerHTML = html + (ui.addPicker ? viewAddPicker() : '') + (ui.convTable ? viewConvTable() : '') + (ui.sync ? viewSync() : '') + (ui.help ? viewHelp() : '');
+  if (!form) ui.avaPick = false;
+  app.innerHTML = html + (ui.addPicker ? viewAddPicker() : '') + (ui.convTable ? viewConvTable() : '') + (ui.avaPick ? viewAvaPicker() : '') + (ui.sync ? viewSync() : '') + (ui.help ? viewHelp() : '');
   loadPhotos(app);
   if (ui.help) afterRender.push(showVersion);
   afterRender.forEach(fn => fn());
@@ -1407,6 +1408,7 @@ function viewEntryDetail(entryId) {
           if (v == null || v === '') return kv(fieldLabel(f), dash, f.type === 'textarea');
           if (f.type === 'number') v = fmtNum(v);
           if (f.type === 'grade') v = SCALES.convert(v, d[`${f.key}_scale`] || sc, sc);
+          if (f.type === 'avaregion') v = avaName(v);
           return kv(fieldLabel(f), esc(v), f.type === 'textarea');
         }),
       ].join('')}</div></div>`;
@@ -1570,6 +1572,140 @@ function tagPickerHTML(sp) {
   </div>`;
 }
 
+// =====================================================================
+// Lawinenbericht (EAWS-Daten, static.avalanche.report): Warnstufe und Lawinenprobleme je Warnregion und Tag.
+// Gespeichert wird die Region als „Name (ID)“, damit sie in der Excel lesbar bleibt.
+// =====================================================================
+const AVA_PREFIXES = ['IT-32-BZ', 'IT-32-TN', 'AT-02', 'AT-03', 'AT-04', 'AT-05', 'AT-06', 'AT-07', 'AT-08', 'DE-BY', 'IT-21', 'IT-23', 'IT-25', 'IT-34', 'IT-36', 'IT-57', 'CH', 'FR'];
+const AVA_PROBLEMS = { new_snow: 'Neuschnee', wind_slab: 'Triebschnee', persistent_weak_layers: 'Altschnee', wet_snow: 'Nassschnee', gliding_snow: 'Gleitschnee', cornices: 'Wechten', favourable_situation: 'Günstige Situation', no_distinct_avalanche_problem: 'Kein ausgeprägtes Problem' };
+const AVA_RECENT = 'tb_ava_recent';
+const avaId = v => (String(v || '').match(/\(([A-Z]{2}[\w-]*)\)\s*$/) || [])[1] || '';
+const avaName = v => String(v || '').replace(/\s*\([A-Z]{2}[\w-]*\)\s*$/, '');
+let avaRegionsP = null, avaRegions = null;
+function loadAvaRegions() {
+  if (avaRegions) return Promise.resolve(avaRegions);
+  return avaRegionsP ||= new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = 'lawinenregionen.js';
+    s.onload = () => ok(avaRegions = typeof AVA_REGIONS !== 'undefined' ? AVA_REGIONS : []);
+    s.onerror = () => { avaRegionsP = null; fail(new Error('Regionen nicht ladbar')); };
+    document.head.appendChild(s);
+  });
+}
+// Punkt-in-Polygon (Strahlverfahren), Koordinaten [Länge, Breite]
+function inRing(lon, lat, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > lat) !== (yj > lat) && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+async function avaRegionAt(lat, lon) {
+  const regions = await loadAvaRegions();
+  return regions.find(r => r.p.some(ring => inRing(lon, lat, ring))) || null;
+}
+const avaValue = r => `${r.n} (${r.id})`;
+function avaRemember(r) {
+  const list = [r.id, ...loadJSON(AVA_RECENT, []).filter(x => x !== r.id)].slice(0, 6);
+  saveJSON(AVA_RECENT, list);
+}
+const avaCache = {};
+async function avaJSON(url) {
+  if (!avaCache[url]) avaCache[url] = fetch(url).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).catch(e => { delete avaCache[url]; throw e; });
+  return avaCache[url];
+}
+// Warnstufe und Probleme für Region + Datum ins Formular schreiben
+async function avaLoad(quiet = false) {
+  if (!form) return;
+  const sp = sportById(form.sportId);
+  const rf = (sp?.fields || []).find(f => f.type === 'avaregion');
+  const id = avaId(form.data[rf?.key]);
+  if (!id || !form.date) return;
+  const d = form.date;
+  try {
+    const ratings = await avaJSON(`https://static.avalanche.report/eaws_bulletins/${d}/${d}.ratings.json`);
+    const level = ratings.maxDangerRatings?.[id];
+    if (!level) throw new Error('keine Stufe');
+    let problems = [];
+    const pre = AVA_PREFIXES.find(p => id.startsWith(p + '-') || id === p);
+    if (pre) {
+      try {
+        const b = await avaJSON(`https://static.avalanche.report/eaws_bulletins/${d}/${d}-${pre}.json`);
+        const bull = (b.bulletins || []).find(x => (x.regions || []).some(r => r.regionID === id));
+        problems = [...new Set((bull?.avalancheProblems || []).map(p => AVA_PROBLEMS[p.problemType] || p.problemType))];
+      } catch { /* Probleme sind optional */ }
+    }
+    if (!form || form.date !== d) return;
+    if ((sp.fields || []).some(f => f.key === 'lws')) form.data.lws = String(level);
+    if ((sp.fields || []).some(f => f.key === 'lawinenprobleme') && problems.length) form.data.lawinenprobleme = problems.join(', ');
+    render();
+    if (!quiet) toast(`Lawinenbericht geladen: Stufe ${level}`);
+  } catch {
+    if (!quiet) toast('Für diesen Tag gibt es keinen Lawinenbericht.');
+  }
+}
+async function avaSetRegion(r) {
+  if (!form || !r) return;
+  const sp = sportById(form.sportId);
+  const rf = (sp?.fields || []).find(f => f.type === 'avaregion');
+  if (!rf) return;
+  form.data[rf.key] = avaValue(r);
+  avaRemember(r);
+  ui.avaPick = false;
+  render();
+  await avaLoad();
+}
+// Standort bestimmen; klappt es nicht, öffnet sich die Regionsliste
+function avaLocate(openListOnFail = true) {
+  const fail = () => { if (openListOnFail && form) { ui.avaPick = true; render(); } };
+  if (!navigator.geolocation) return fail();
+  navigator.geolocation.getCurrentPosition(async pos => {
+    try {
+      const r = await avaRegionAt(pos.coords.latitude, pos.coords.longitude);
+      if (r) avaSetRegion(r); else { toast('Standort liegt in keiner Lawinen-Warnregion.'); fail(); }
+    } catch { fail(); }
+  }, fail, { timeout: 10000, maximumAge: 600000 });
+}
+
+function viewAvaPicker() {
+  const regions = avaRegions;
+  if (!regions) { loadAvaRegions().then(r => ui.avaPick && r && render()).catch(() => { ui.avaPick = false; toast('Regionen konnten nicht geladen werden.'); }); return ''; }
+  return `<div class="backdrop" data-act="avaClose"></div>
+  <div class="sheet" role="dialog" aria-label="Lawinenregion wählen">
+    <div class="sheet-head"><h3>Lawinenregion</h3><button class="icon-btn" data-act="avaClose" aria-label="Schließen">✕</button></div>
+    <input class="ava-search" type="search" placeholder="Region suchen" data-bind="avaSearch" value="${esc(ui.avaSearch || '')}">
+    <div class="ava-list" id="avalist">${avaListHTML()}</div>
+  </div>`;
+}
+function avaListHTML() {
+  const regions = avaRegions || [];
+  const q = (ui.avaSearch || '').trim().toLowerCase();
+  const recent = loadJSON(AVA_RECENT, []).map(id => regions.find(r => r.id === id)).filter(Boolean);
+  const list = q ? regions.filter(r => r.n.toLowerCase().includes(q) || r.id.toLowerCase().includes(q)).slice(0, 60) : recent;
+  const country = id => ({ AT: 'Österreich', DE: 'Bayern', CH: 'Schweiz', FR: 'Frankreich', IT: 'Italien' }[id.slice(0, 2)] || '');
+  if (!list.length) return `<p class="muted ava-empty">${q ? 'Keine Region gefunden.' : 'Namen der Region oder des Gebirges eingeben.'}</p>`;
+  return (q ? '' : '<div class="filter-label">Zuletzt gewählt</div>') + list.map(r => `<button type="button" class="ava-item" data-act="avaChoose" data-id="${esc(r.id)}">
+    <span>${esc(r.n)}</span><span class="muted">${esc(country(r.id))}</span></button>`).join('');
+}
+// Neue Tour: Region automatisch bestimmen – per Standort, wenn freigegeben, sonst die zuletzt gewählte
+async function avaAuto() {
+  if (!form || form.avaAutoDone) return;
+  form.avaAutoDone = true;
+  const sp = sportById(form.sportId);
+  const rf = (sp?.fields || []).find(f => f.type === 'avaregion');
+  if (!rf || form.data[rf.key]) return;
+  let granted = false;
+  try { granted = (await navigator.permissions?.query({ name: 'geolocation' }))?.state === 'granted'; } catch { }
+  if (granted) return avaLocate(false);
+  const last = loadJSON(AVA_RECENT, [])[0];
+  if (!last) return;
+  try {
+    const r = (await loadAvaRegions()).find(x => x.id === last);
+    if (r && form && !form.data[rf.key]) { form.data[rf.key] = avaValue(r); render(); avaLoad(true); }
+  } catch { }
+}
+
 function fieldInputHTML(f, d, sp) {
   const val = d[f.key];
   const ph = f.placeholder ? ` placeholder="${esc(f.placeholder)}"` : '';
@@ -1587,6 +1723,14 @@ function fieldInputHTML(f, d, sp) {
     return `<div class="field">${label}
       <div class="ranges" style="margin-bottom:0;">
         ${opts.map(o => `<button type="button" class="chip ${String(val ?? '') === o ? 'on' : ''}" data-act="setChipField" data-k="${esc(f.key)}" data-v="${esc(o)}">${esc(o)}</button>`).join('')}
+      </div></div>`;
+  }
+  if (f.type === 'avaregion') {
+    // Lawinenregion: per Standort oder aus der Liste; lädt Warnstufe und Lawinenprobleme des Tourtags
+    return `<div class="field">${label}
+      <div class="ava-row">
+        <button type="button" class="ava-pick ${val ? '' : 'is-empty'}" data-act="avaOpen" data-k="${esc(f.key)}">${esc(avaName(val) || 'Region wählen')}</button>
+        <button type="button" class="btn small" data-act="avaLocate">Standort</button>
       </div></div>`;
   }
   if (f.type === 'grade') {
@@ -1608,6 +1752,7 @@ function viewEntryForm(entryId, sportIdParam) {
   if (!form || form.key !== location.hash) form = initForm(existing, sportIdParam);
   const sp = sportById(form.sportId);
   if (!sp) return notFound();
+  if (!existing && !form.avaAutoDone && (sp.fields || []).some(f => f.type === 'avaregion')) setTimeout(avaAuto, 0);
   const backHref = existing ? `#/entry/${esc(existing.id)}` : `#/sport/${esc(sp.id)}`;
 
   return `${header(existing ? `${sp.name} bearbeiten` : sp.name, { back: backHref, guard: true })}
@@ -1677,6 +1822,7 @@ function viewNewSport() {
               <option value="number" ${f.type === 'number' ? 'selected' : ''}>Zahl</option>
               <option value="chips" ${f.type === 'chips' ? 'selected' : ''}>Auswahl-Chips</option>
               <option value="textarea" ${f.type === 'textarea' ? 'selected' : ''}>Mehrzeilig</option>
+              ${f.type === 'avaregion' ? '<option value="avaregion" selected>Lawinenregion</option>' : ''}
             </select>
           </div>
           <div class="builder-extra">
@@ -1767,6 +1913,7 @@ function helpContent() {
       'Alle Felder sind freiwillig – nichts muss ausgefüllt werden.',
       'Beim Klettern und Bouldern wählst du die Disziplin im Auswahlfeld – mehrere gleichzeitig sind möglich. Bei den Routen wählst du zuerst die Skala; sie gilt für alle Routen dieser Tour. Darunter tickst du beliebig viele Routen schnell untereinander.',
       'Unter „Art“ wählst du pro Route eine Begehungsart. Bei „+ Route“ wird die Begehungsart der Route davor übernommen, der Grad bleibt leer.',
+      ...((esp?.fields || []).some(f => f.type === 'avaregion') ? ['Lawinenbericht bei Skitouren: Unter „Lawinenregion“ tippst du auf „Standort“ oder wählst die Warnregion aus der Liste (Suche nach Region oder Gebirge). Die App lädt dann für das Tourdatum die Warnstufe in „LWS“ und die Lawinenprobleme. Ändert sich das Datum, wird der Bericht neu geladen. Bei einer neuen Tour wird die Region automatisch gesetzt: per Standort, wenn du ihn freigegeben hast, sonst die zuletzt gewählte. Quelle: die offiziellen Lawinenwarndienste (EAWS), für Österreich, Bayern, Schweiz, Frankreich und Italien.'] : []),
       'In einer gespeicherten Tour bearbeitest du eine ganze Box per Doppeltipp darauf. „✓ Fertig“ oder Tippen daneben speichert.',
       'Zurück geht es mit ‹ oben links. Bei ungespeicherten Werten kommt vorher ein kurzer Hinweis.',
       'Unter „Fotos & Videos“ kannst du Bilder oder Videos hinzufügen. Ein Foto antippen und „★ Als Hauptbild“ wählen setzt das Bild für die Listen.',
@@ -1841,6 +1988,10 @@ const ACTIONS = {
   },
   openConv(el) { ui.convTable = el.dataset.sp; render(); },
   closeConv() { ui.convTable = null; render(); },
+  avaOpen() { ui.avaPick = true; ui.avaSearch = ''; render(); setTimeout(() => $('.ava-search')?.focus(), 50); },
+  avaClose() { ui.avaPick = false; render(); },
+  avaLocate() { avaLocate(true); },
+  avaChoose(el) { avaSetRegion((avaRegions || []).find(r => r.id === el.dataset.id)); },
   chartMode(el) {
     ui.chartMode = el.dataset.m;
     render();
@@ -2078,7 +2229,14 @@ const BIND = {
     const s = $('.search[data-bind=sportSearch]');
     if (s) { s.focus({ preventScroll: true }); try { s.setSelectionRange(pos, pos); } catch {} }
   },
-  formDate(el) { if (form) form.date = el.value; },
+  formDate(el) {
+    if (!form) return;
+    form.date = el.value;
+    // Lawinenbericht zum neuen Datum nachladen
+    clearTimeout(form.avaT);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(el.value)) form.avaT = setTimeout(() => avaLoad(), 600);
+  },
+  avaSearch(el) { ui.avaSearch = el.value; const l = $('#avalist'); if (l) l.innerHTML = avaListHTML(); },
   fVal(el) { if (form) form.data[el.dataset.k] = el.value; },
   fNum(el) { if (form) form.data[el.dataset.k] = parseNum(el.value); },
   fGrade(el) { if (form) { form.data[el.dataset.k] = el.value; form.data[`${el.dataset.k}_scale`] = el.dataset.sc; } },
@@ -2274,6 +2432,7 @@ function reloadIfIdle() {
 }
 
 const AUSRICHTUNG_FIELD = { key: 'ausrichtung', label: 'Ausrichtung', type: 'chips', options: ['N', 'NO', 'O', 'SO', 'S', 'SW', 'W', 'NW'] };
+const AVA_FIELDS = [{ key: 'lawinenregion', label: 'Lawinenregion', type: 'avaregion' }, { key: 'lawinenprobleme', label: 'Lawinenprobleme', type: 'text' }];
 
 // Gespeicherte Daten an neue App-Versionen anpassen (ohne „Nicht gesichert“ auszulösen)
 function migrate() {
@@ -2289,6 +2448,13 @@ function migrate() {
     if (sp.id === 'skitour' && !(sp.fields || []).some(f => f.key === 'ausrichtung')) {
       const at = sp.fields.findIndex(f => f.key === 'hm') + 1 || sp.fields.length;
       sp.fields.splice(at, 0, { ...AUSRICHTUNG_FIELD });
+      sportsChanged = true;
+    }
+    // Skitour: Lawinenregion vor der LWS, Lawinenprobleme danach
+    if (sp.id === 'skitour' && !(sp.fields || []).some(f => f.type === 'avaregion')) {
+      const li = sp.fields.findIndex(f => f.key === 'lws');
+      if (li >= 0) { sp.fields.splice(li + 1, 0, { ...AVA_FIELDS[1] }); sp.fields.splice(li, 0, { ...AVA_FIELDS[0] }); }
+      else sp.fields.push({ ...AVA_FIELDS[0] }, { ...AVA_FIELDS[1] });
       sportsChanged = true;
     }
   }
