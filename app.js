@@ -1428,6 +1428,7 @@ function viewEntryDetail(entryId) {
     ${e.photo ? `<div class="photo-lg tappable" data-photo="${esc(e.photo)}" data-act="openTitle" data-eid="${esc(e.id)}" aria-label="Galerie öffnen"></div>` : ''}
     <span class="pill">${esc(sp.name)}</span>
     ${infoBox}
+    ${editing === 'info' ? '' : avaBoxHTML(e.id)}
     ${sp.kind === 'routes' ? `<section>
       <h2>${sp.id === 'bouldern' ? 'Boulder' : 'Routen'} (${(editing === 'routes' ? form.routes : e.routes || []).length})${(() => {
         // Skala, in der die Grade gerade angezeigt werden
@@ -1453,7 +1454,16 @@ function infoFieldsHTML(sp) {
       <input type="date" data-bind="formDate" value="${esc(form.date)}">
     </label>
     ${showTagsFor(sp) ? tagPickerHTML(sp) : ''}
-    ${(sp.fields || []).map(f => fieldInputHTML(f, form.data, sp)).join('')}`;
+    ${fieldsHTML(sp)}`;
+}
+// Mit Lawinenregion: unter der Region zuerst der automatische Bericht, danach klar getrennt die eigenen Angaben
+function fieldsHTML(sp) {
+  const all = sp.fields || [], html = list => list.map(f => fieldInputHTML(f, form.data, sp)).join('');
+  const at = all.findIndex(f => f.type === 'avaregion');
+  if (at < 0) return html(all);
+  const rest = all.slice(at + 1).filter(f => !isAvaValue(f));
+  return `${html(all.slice(0, at + 1).filter(f => !isAvaValue(f)))}${avaBoxHTML()}
+    ${rest.length ? `<div class="own-head">Selbst eintragen</div>${html(rest)}` : ''}`;
 }
 
 // Routen-Editor: zuerst die Skala wählen, sie gilt für alle Routen dieser Tour
@@ -1612,38 +1622,178 @@ function avaRemember(r) {
 }
 const avaCache = {};
 async function avaJSON(url) {
-  if (!avaCache[url]) avaCache[url] = fetch(url).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).catch(e => { delete avaCache[url]; throw e; });
+  if (!avaCache[url]) avaCache[url] = fetch(url, { signal: AbortSignal.timeout?.(30000) }).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).catch(e => { delete avaCache[url]; throw e; });
   return avaCache[url];
 }
+// Vollständiger Lawinenlagebericht einer Region an einem Tag, gekürzt auf das, was die App anzeigt.
+// Deutsche Fassung, wenn vorhanden. Die letzten Berichte bleiben auf dem Gerät (offline am Berg lesbar).
+const AVA_REPORTS = 'tb_ava_reports';
+const AVA_LEVELS = { low: 1, moderate: 2, considerable: 3, high: 4, very_high: 5 };
+const AVA_LEVEL_NAMES = ['', 'Gering', 'Mäßig', 'Erheblich', 'Groß', 'Sehr groß'];
+const AVA_SIZES = ['', 'klein', 'mittel', 'groß', 'sehr groß', 'extrem groß'];
+const AVA_TIMES = { earlier: 'zuerst', later: 'im Tagesverlauf' };
+const AVA_TENDENCY = { steady: 'gleichbleibend', increasing: 'zunehmend', decreasing: 'abnehmend' };
+const AVA_PATTERNS = { DP1: 'Bodennahe Schwachschicht', DP2: 'Gleitschnee', DP3: 'Regen', DP4: 'Kalt auf warm / warm auf kalt', DP5: 'Schnee nach langer Kälteperiode', DP6: 'Lockerer Schnee und Wind', DP7: 'Schneearm neben schneereich', DP8: 'Eingeschneiter Oberflächenreif', DP9: 'Eingeschneiter Graupel', DP10: 'Frühjahrssituation' };
+const AVA_ICONS = ['new_snow', 'wind_slab', 'persistent_weak_layers', 'wet_snow', 'gliding_snow', 'cornices', 'no_distinct_avalanche_problem'];
+// Berichtstexte enthalten HTML: in reinen Text mit Zeilenumbrüchen und Aufzählungen umwandeln
+function avaText(html) {
+  const t = String(html || '').replace(/<li[^>]*>/gi, '\n• ').replace(/<br\s*\/?>|<\/(p|h\d|ul|ol|div)>/gi, '\n').replace(/^\s*\*\s+/gm, '• ');
+  return new DOMParser().parseFromString(t, 'text/html').body.textContent.replace(/[ \t ]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+function avaCompact(b, level) {
+  if (!b) return { level, ratings: [], problems: [], texts: [] };
+  const el = e => ({ lo: e?.lowerBound || '', hi: e?.upperBound || '' });
+  const texts = [
+    ['Lawinengefahr', b.avalancheActivity?.comment],
+    ['Schneedecke', b.snowpackStructure?.comment],
+    ['Wetter', b.weatherForecast?.comment],
+    ['Wetterrückblick', b.weatherReview?.comment],
+    ['Tendenz', [].concat(b.tendency || []).map(t => [AVA_TENDENCY[t.tendencyType] ? `Lawinengefahr ${AVA_TENDENCY[t.tendencyType]}.` : '', avaText(t.highlights), avaText(t.comment)].filter(Boolean).join('\n')).join('\n')],
+  ].map(([h, t]) => [h, avaText(t)]).filter(x => x[1]);
+  return {
+    level,
+    ratings: (b.dangerRatings || []).map(r => ({ v: AVA_LEVELS[r.mainValue] || 0, t: r.validTimePeriod || '', ...el(r.elevation) })).filter(r => r.v),
+    problems: (b.avalancheProblems || []).map(p => ({ type: p.problemType, asp: p.aspects || [], size: p.avalancheSize || 0, t: p.validTimePeriod || '', text: avaText(p.comment), ...el(p.elevation) })),
+    head: avaText(b.avalancheActivity?.highlights),
+    texts,
+    patterns: (b.customData?.LWD_Tyrol?.dangerPatterns || []).map(x => AVA_PATTERNS[x]).filter(Boolean),
+    source: b.source?.provider?.name || '',
+    url: /^https:\/\//.test(b.source?.provider?.website || '') ? b.source.provider.website : '',
+    published: b.publicationTime || '',
+  };
+}
+const avaReps = {};   // „Datum|Region“ -> { s: 'loading' | 'ok' | 'none' | 'offline', r: Bericht }
+const avaPending = {};
+function avaStore(key, r) {
+  const list = loadJSON(AVA_REPORTS, []).filter(x => x.key !== key);
+  // Nur Zwischenspeicher: ist kein Platz, wird er stillschweigend nicht geschrieben
+  try { localStorage.setItem(AVA_REPORTS, JSON.stringify([{ key, at: Date.now(), r }, ...list].slice(0, 30))); } catch { }
+}
+function avaReport(date, id) {
+  const key = `${date}|${id}`;
+  if (avaPending[key]) return avaPending[key];
+  const saved = loadJSON(AVA_REPORTS, []).find(x => x.key === key);
+  // Berichte vergangener Tage ändern sich nicht mehr; der aktuelle wird nach einer Stunde neu geholt
+  if (saved && (isoToday() > date && saved.at > toTs(date) + 2 * 864e5 || Date.now() - saved.at < 36e5)) {
+    avaReps[key] = { s: 'ok', r: saved.r };
+    return Promise.resolve(saved.r);
+  }
+  avaReps[key] = saved ? { s: 'ok', r: saved.r } : { s: 'loading' };
+  const base = `https://static.avalanche.report/eaws_bulletins/${date}/${date}`;
+  return avaPending[key] = (async () => {
+    try {
+      const level = (await avaJSON(`${base}.ratings.json`)).maxDangerRatings?.[id];
+      if (!level) throw new Error('404');
+      const pre = AVA_PREFIXES.find(p => id.startsWith(p + '-') || id === p);
+      const find = j => (j?.bulletins || []).find(x => (x.regions || []).some(r => r.regionID === id));
+      let b = null, complete = true;
+      if (pre) {
+        b = find(await avaJSON(`${base}-${pre}.de.json`).catch(() => null));
+        if (!b) b = find(await avaJSON(`${base}-${pre}.json`).catch(e => { if (!/^404$/.test(e.message)) complete = false; return null; }));
+      }
+      const r = avaCompact(b, level);
+      if (complete) avaStore(key, r);
+      avaReps[key] = { s: 'ok', r };
+      return r;
+    } catch (e) {
+      if (saved) return saved.r;
+      avaReps[key] = { s: /^404$/.test(e.message) ? 'none' : 'offline' };
+      return null;
+    } finally { delete avaPending[key]; }
+  })();
+}
+const avaProblemText = r => [...new Set(r.problems.map(p => AVA_PROBLEMS[p.type] || p.type))].join(', ');
+const avaMatches = r => !!form && String(form.data.lws ?? '') === String(r.level) && (form.data.lawinenprobleme || '') === avaProblemText(r);
+
 // Warnstufe und Probleme für Region + Datum ins Formular schreiben
 async function avaLoad(quiet = false) {
   if (!form) return;
-  const sp = sportById(form.sportId);
-  const rf = (sp?.fields || []).find(f => f.type === 'avaregion');
-  const id = avaId(form.data[rf?.key]);
-  if (!id || !form.date) return;
-  const d = form.date;
-  try {
-    const ratings = await avaJSON(`https://static.avalanche.report/eaws_bulletins/${d}/${d}.ratings.json`);
-    const level = ratings.maxDangerRatings?.[id];
-    if (!level) throw new Error('keine Stufe');
-    let problems = [];
-    const pre = AVA_PREFIXES.find(p => id.startsWith(p + '-') || id === p);
-    if (pre) {
-      try {
-        const b = await avaJSON(`https://static.avalanche.report/eaws_bulletins/${d}/${d}-${pre}.json`);
-        const bull = (b.bulletins || []).find(x => (x.regions || []).some(r => r.regionID === id));
-        problems = [...new Set((bull?.avalancheProblems || []).map(p => AVA_PROBLEMS[p.problemType] || p.problemType))];
-      } catch { /* Probleme sind optional */ }
-    }
-    if (!form || form.date !== d) return;
-    if ((sp.fields || []).some(f => f.key === 'lws')) form.data.lws = String(level);
-    if ((sp.fields || []).some(f => f.key === 'lawinenprobleme') && problems.length) form.data.lawinenprobleme = problems.join(', ');
-    render();
-    if (!quiet) toast(`Lawinenbericht geladen: Stufe ${level}`);
-  } catch {
-    if (!quiet) toast('Für diesen Tag gibt es keinen Lawinenbericht.');
+  const f = form, sp = sportById(f.sportId);
+  const rf = (sp?.fields || []).find(x => x.type === 'avaregion');
+  const id = avaId(f.data[rf?.key]);
+  if (!id || !f.date) return;
+  const d = f.date, has = k => sp.fields.some(x => x.key === k);
+  const p = avaReport(d, id);
+  avaRefresh();
+  const r = await p;
+  if (form !== f || f.date !== d || avaId(f.data[rf.key]) !== id) return;
+  const prev = f.avaWritten;
+  if (r) {
+    const probs = avaProblemText(r);
+    if (has('lws')) f.data.lws = String(r.level);
+    if (has('lawinenprobleme') && (probs || prev && f.data.lawinenprobleme === prev.probs)) f.data.lawinenprobleme = probs;
+    f.avaWritten = { lws: String(r.level), probs };
+    f.avaManual = false;
+  } else if (prev) {
+    // Werte des vorigen Berichts gelten für diesen Tag nicht
+    if (f.data.lws === prev.lws) f.data.lws = '';
+    if (f.data.lawinenprobleme === prev.probs) f.data.lawinenprobleme = '';
+    f.avaWritten = null;
   }
+  avaRefresh();
+  if (!quiet) toast(r ? `Lawinenbericht geladen: Stufe ${r.level}` : avaReps[`${d}|${id}`]?.s === 'offline' ? 'Lawinenbericht nicht erreichbar.' : 'Für diesen Tag gibt es keinen Lawinenbericht.');
+}
+
+// --- Anzeige des Berichts (Formular und Tour-Ansicht) ---
+const avaElev = x => {
+  const n = v => v === 'treeline' ? 'der Waldgrenze' : `${v} m`;
+  if (x.lo && x.hi) return `zwischen ${n(x.lo)} und ${n(x.hi)}`;
+  return x.lo ? `über ${n(x.lo)}` : x.hi ? `unter ${n(x.hi)}` : '';
+};
+const avaLevelIcon = v => `<img class="ava-lvl" src="symbole/stufe-${v >= 4 ? '4-5' : v}.svg" alt="">`;
+function avaMiniRose(asp) {
+  const on = asp.map(a => a.replace(/E/g, 'O'));
+  const pt = deg => { const a = deg * Math.PI / 180; return `${(20 + 18 * Math.sin(a)).toFixed(1)} ${(20 - 18 * Math.cos(a)).toFixed(1)}`; };
+  return `<svg class="ava-rose" viewBox="0 0 40 40" role="img" aria-label="${esc(ASPECTS.filter(a => on.includes(a)).join(', '))}">${ASPECTS.map((a, i) =>
+    `<path class="${on.includes(a) ? 'on' : ''}" d="M20 20 L${pt(i * 45 - 22.5)} A18 18 0 0 1 ${pt(i * 45 + 22.5)} Z"/>`).join('')}</svg>`;
+}
+function avaReportHTML(r, key) {
+  const open = ui.avaFull === key;
+  const ratings = r.ratings.length ? [...r.ratings].sort((a, b) => (a.t === 'later') - (b.t === 'later') || b.v - a.v) : [{ v: r.level }];
+  const probIcon = p => AVA_ICONS.includes(p.type) ? `<img class="ava-prob-img" src="symbole/${p.type}.svg" alt="">` : '';
+  const name = p => AVA_PROBLEMS[p.type] || p.type;
+  const pub = r.published ? new Date(r.published) : null;
+  return `<div class="ava-levels">${ratings.map(x => `<div class="ava-level">${avaLevelIcon(x.v)}
+      <span><b>${x.v} – ${AVA_LEVEL_NAMES[x.v]}</b>${[avaElev(x), AVA_TIMES[x.t]].filter(Boolean).map(t => `<small>${esc(t)}</small>`).join('')}</span></div>`).join('')}</div>
+    ${r.problems.length ? `<div class="ava-probs ${open ? 'full' : ''}">${r.problems.map((p, i) => open
+      ? `<div class="ava-prob">${probIcon(p)}<span><b>${esc(name(p))}</b>${[avaElev(p), AVA_TIMES[p.t], AVA_SIZES[p.size] ? `Lawinengröße: ${AVA_SIZES[p.size]}` : ''].filter(Boolean).map(t => `<small>${esc(t)}</small>`).join('')}</span>${p.asp.length ? avaMiniRose(p.asp) : ''}
+          ${p.text && p.text !== r.problems[i + 1]?.text ? `<p>${esc(p.text)}</p>` : ''}</div>`
+      : `<div class="ava-prob">${probIcon(p)}<small>${esc(name(p))}</small></div>`).join('')}</div>` : ''}
+    ${open ? `<div class="ava-texts">
+      ${r.head ? `<p><b>${esc(r.head)}</b></p>` : ''}
+      ${r.patterns?.length ? `<h4>Gefahrenmuster</h4><p>${esc(r.patterns.join(', '))}</p>` : ''}
+      ${r.texts.map(([h, t]) => `<h4>${esc(h)}</h4><p>${esc(t)}</p>`).join('')}
+      ${r.source ? `<p class="muted ava-src">${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.source)}</a>` : esc(r.source)}${pub && !isNaN(pub) ? ` · ${fmtDate(pub.getTime())}, ${hhmm(pub)} Uhr` : ''}</p>` : ''}
+    </div>` : ''}
+    ${r.texts.length || r.problems.length ? `<button type="button" class="btn subtle ava-toggle" data-act="avaToggle" data-key="${esc(key)}" aria-expanded="${open}">${open ? 'Bericht einklappen' : 'Vollständigen Bericht anzeigen'}</button>` : ''}`;
+}
+// Block „Lawinenbericht“. Ohne Tour-ID gehört er zum offenen Formular und enthält dort auch LWS und Lawinenprobleme.
+function avaBoxHTML(eid = '') {
+  const src = eid ? entryById(eid) : form, sp = src && sportById(src.sportId);
+  if (!sp) return '';
+  const rf = sp.fields.find(f => f.type === 'avaregion');
+  const id = avaId(src.data?.[rf?.key]), key = `${src.date}|${id}`;
+  if (eid && !id) return '';
+  if (id && src.date && !avaReps[key]) avaReport(src.date, id).then(avaRefresh);
+  const st = id ? avaReps[key] : null;
+  let manual = '';
+  if (!eid) {
+    const auto = st?.s === 'ok' && avaMatches(st.r);
+    if (auto && !form.avaWritten) form.avaWritten = { lws: String(st.r.level), probs: avaProblemText(st.r) };
+    manual = st?.s === 'loading' ? ''
+      : auto && !form.avaManual ? '<button type="button" class="btn subtle ava-toggle" data-act="avaManual">Werte selbst ändern</button>'
+      : `<div class="ava-manual">${sp.fields.filter(isAvaValue).map(f => fieldInputHTML(f, form.data, sp)).join('')}</div>`;
+  }
+  const body = !st ? '' : st.s === 'ok' ? avaReportHTML(st.r, key)
+    : `<p class="muted ava-note">${{ loading: 'Bericht wird geladen …', none: 'Für diesen Tag gibt es keinen Lawinenbericht.', offline: 'Lawinenbericht nicht erreichbar.' }[st.s]}</p>`;
+  return `<div class="ava-box ${st?.s === 'ok' ? 'is-auto' : ''}" data-eid="${esc(eid)}">
+    ${st ? `<div class="ava-head"><b>Lawinenbericht ${esc(fmtDateISO(src.date))}</b>${st.s === 'ok' ? '<span class="tag accent">Automatisch</span>' : ''}</div>` : ''}
+    ${body}${manual}</div>`;
+}
+const isAvaValue = f => f.key === 'lws' || f.key === 'lawinenprobleme';
+// Nur den Berichtsblock neu aufbauen, damit ein gerade benutztes Eingabefeld die Tastatur behält
+function avaRefresh() {
+  $$('.ava-box').forEach(el => { if (el.dataset.eid || form) el.outerHTML = avaBoxHTML(el.dataset.eid); });
 }
 async function avaSetRegion(r) {
   if (!form || !r) return;
@@ -1706,6 +1856,23 @@ async function avaAuto() {
   } catch { }
 }
 
+// Ausrichtung: Expositionsrose wie im Lawinenlagebericht, mehrere Sektoren wählbar (gespeichert als „N, NO“)
+const ASPECTS = ['N', 'NO', 'O', 'SO', 'S', 'SW', 'W', 'NW'];
+const isAspectField = f => f.type === 'chips' && f.key === 'ausrichtung';
+const parseAspects = v => { const on = String(v ?? '').toUpperCase().split(/[^A-Z]+/); return ASPECTS.filter(a => on.includes(a)); };
+function aspectRoseHTML(f, val) {
+  const on = parseAspects(val), C = 110, R = 84;
+  const pt = (deg, r) => { const a = deg * Math.PI / 180; return `${(C + r * Math.sin(a)).toFixed(1)} ${(C - r * Math.cos(a)).toFixed(1)}`; };
+  return `<svg class="rose" viewBox="0 0 220 220" role="group" aria-label="${esc(fieldLabel(f))}">
+    ${ASPECTS.map((a, i) => {
+      const [x, y] = pt(i * 45, 98).split(' '), sel = on.includes(a);
+      return `<g class="rose-sec ${sel ? 'on' : ''}" role="button" aria-pressed="${sel}" aria-label="${a}" data-act="toggleAspect" data-k="${esc(f.key)}" data-v="${a}">
+        <path d="M${C} ${C} L${pt(i * 45 - 22.5, R)} A${R} ${R} 0 0 1 ${pt(i * 45 + 22.5, R)} Z"/>
+        <text x="${x}" y="${y}">${a}</text></g>`;
+    }).join('')}
+  </svg>`;
+}
+
 function fieldInputHTML(f, d, sp) {
   const val = d[f.key];
   const ph = f.placeholder ? ` placeholder="${esc(f.placeholder)}"` : '';
@@ -1718,6 +1885,7 @@ function fieldInputHTML(f, d, sp) {
     return `<label class="field">${label}
       <input inputmode="decimal" autocomplete="off" data-bind="fNum" data-k="${esc(f.key)}" value="${esc(val != null ? fmtNum(val) : '')}"${ph}></label>`;
   }
+  if (isAspectField(f)) return `<div class="field">${label}${aspectRoseHTML(f, val)}</div>`;
   if (f.type === 'chips') {
     const opts = Array.isArray(f.options) ? f.options : String(f.options ?? '').split(',').map(x => x.trim()).filter(Boolean);
     return `<div class="field">${label}
@@ -1913,7 +2081,8 @@ function helpContent() {
       'Alle Felder sind freiwillig – nichts muss ausgefüllt werden.',
       'Beim Klettern und Bouldern wählst du die Disziplin im Auswahlfeld – mehrere gleichzeitig sind möglich. Bei den Routen wählst du zuerst die Skala; sie gilt für alle Routen dieser Tour. Darunter tickst du beliebig viele Routen schnell untereinander.',
       'Unter „Art“ wählst du pro Route eine Begehungsart. Bei „+ Route“ wird die Begehungsart der Route davor übernommen, der Grad bleibt leer.',
-      ...((esp?.fields || []).some(f => f.type === 'avaregion') ? ['Lawinenbericht bei Skitouren: Unter „Lawinenregion“ tippst du auf „Standort“ oder wählst die Warnregion aus der Liste (Suche nach Region oder Gebirge). Die App lädt dann für das Tourdatum die Warnstufe in „LWS“ und die Lawinenprobleme. Ändert sich das Datum, wird der Bericht neu geladen. Bei einer neuen Tour wird die Region automatisch gesetzt: per Standort, wenn du ihn freigegeben hast, sonst die zuletzt gewählte. Quelle: die offiziellen Lawinenwarndienste (EAWS), für Österreich, Bayern, Schweiz, Frankreich und Italien.'] : []),
+      ...((esp?.fields || []).some(isAspectField) ? ['Die „Ausrichtung“ wählst du in der Rose wie im Lawinenlagebericht: Himmelsrichtung antippen färbt sie blau, nochmal antippen nimmt sie wieder weg. Mehrere Richtungen sind möglich.'] : []),
+      ...((esp?.fields || []).some(f => f.type === 'avaregion') ? ['Lawinenbericht bei Skitouren: Unter „Lawinenregion“ tippst du auf „Standort“ oder wählst die Warnregion aus der Liste (Suche nach Region oder Gebirge). Die App lädt dann für das Tourdatum die Warnstufe in „LWS“ und die Lawinenprobleme. Der graue Block darunter kommt automatisch aus dem Bericht: Warnstufe je Höhenlage und die Lawinenprobleme mit ihren Symbolen. „Vollständigen Bericht anzeigen“ klappt Expositionen, Gefahrenbeschreibung, Schneedecke, Wetter und Tendenz aus, soweit der Warndienst sie veröffentlicht. „Werte selbst ändern“ öffnet LWS und Lawinenprobleme zum Überschreiben. Alles unter „Selbst eintragen“ füllst du selbst aus. In der gespeicherten Tour steht der Bericht unter den Angaben; die letzten 30 Berichte bleiben offline lesbar. Ändert sich das Datum, wird der Bericht neu geladen. Bei einer neuen Tour wird die Region automatisch gesetzt: per Standort, wenn du ihn freigegeben hast, sonst die zuletzt gewählte. Quelle: die offiziellen Lawinenwarndienste (EAWS), für Österreich, Bayern, Schweiz, Frankreich und Italien.'] : []),
       'In einer gespeicherten Tour bearbeitest du eine ganze Box per Doppeltipp darauf. „✓ Fertig“ oder Tippen daneben speichert.',
       'Zurück geht es mit ‹ oben links. Bei ungespeicherten Werten kommt vorher ein kurzer Hinweis.',
       'Unter „Fotos & Videos“ kannst du Bilder oder Videos hinzufügen. Ein Foto antippen und „★ Als Hauptbild“ wählen setzt das Bild für die Listen.',
@@ -1991,6 +2160,8 @@ const ACTIONS = {
   avaOpen() { ui.avaPick = true; ui.avaSearch = ''; render(); setTimeout(() => $('.ava-search')?.focus(), 50); },
   avaClose() { ui.avaPick = false; render(); },
   avaLocate() { avaLocate(true); },
+  avaToggle(el) { ui.avaFull = ui.avaFull === el.dataset.key ? null : el.dataset.key; render(); },
+  avaManual() { if (form) { form.avaManual = true; render(); } },
   avaChoose(el) { avaSetRegion((avaRegions || []).find(r => r.id === el.dataset.id)); },
   chartMode(el) {
     ui.chartMode = el.dataset.m;
@@ -2036,6 +2207,12 @@ const ACTIONS = {
     if (!form) return;
     const k = el.dataset.k, v = el.dataset.v;
     form.data[k] = form.data[k] === v ? '' : v;
+    render();
+  },
+  toggleAspect(el) {
+    if (!form) return;
+    const k = el.dataset.k, v = el.dataset.v, on = parseAspects(form.data[k]);
+    form.data[k] = ASPECTS.filter(a => on.includes(a) !== (a === v)).join(', ');
     render();
   },
   addRoute() {

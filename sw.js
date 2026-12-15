@@ -1,6 +1,7 @@
 // Service Worker: App offline verfügbar machen
-const VERSION = 'tb-v17';
-const SHELL = ['./', 'index.html', 'style.css', 'scales.js', 'seed.js', 'app.js', 'lawinenregionen.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
+const VERSION = 'tb-v19';
+const SHELL = ['./', 'index.html', 'style.css', 'scales.js', 'seed.js', 'app.js', 'lawinenregionen.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png',
+  ...['stufe-1', 'stufe-2', 'stufe-3', 'stufe-4-5', 'new_snow', 'wind_slab', 'persistent_weak_layers', 'wet_snow', 'gliding_snow', 'cornices', 'no_distinct_avalanche_problem'].map(n => `symbole/${n}.svg`)];
 const XLSX_CDN = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
 
 self.addEventListener('install', e => {

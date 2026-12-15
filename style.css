@@ -1,4 +1,4 @@
-﻿:root {
+:root {
   color-scheme: light dark;
   --bg: #f6f6f4; --surface: #ffffff; --surface-2: #efefec;
   --text: #191919; --muted: #666666; --line: #e2e2de; --ghost: #a3a3a3;
@@ -376,6 +376,13 @@ body.viewer-open { overflow: hidden; }
 .sheet-note { margin: 0 0 10px; font-size: 14px; }
 
 /* Lawinenregion: Auswahl im Formular und Liste mit Suche */
+/* Ausrichtung: Expositionsrose wie im Lawinenlagebericht */
+.rose { display: block; width: 220px; max-width: 100%; margin: 0 auto; -webkit-user-select: none; user-select: none; }
+.rose-sec { cursor: pointer; outline: none; }
+.rose-sec path { fill: var(--surface-2); stroke: var(--ghost); stroke-width: 1.5; stroke-linejoin: round; }
+.rose-sec text { fill: var(--muted); font-size: 14px; font-weight: 500; text-anchor: middle; dominant-baseline: central; }
+.rose-sec.on path { fill: var(--accent); }
+.rose-sec.on text { fill: var(--accent); font-weight: 700; }
 .ava-row { display: flex; gap: 8px; align-items: stretch; }
 .ava-row .btn.small { min-height: 46px; }
 .ava-pick { flex: 1; min-width: 0; min-height: 46px; text-align: left; padding: 0 12px; font: inherit; font-size: 16px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -412,3 +419,30 @@ body.viewer-open { overflow: hidden; }
   opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; z-index: 30; max-width: 90vw;
 }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
+/* Lawinenbericht: automatischer Block, abgesetzt von den eigenen Angaben */
+.ava-box { margin-bottom: 12px; }
+.ava-box.is-auto { padding: 12px; background: var(--surface-2); border-radius: 12px; }
+main > .ava-box { margin-bottom: 10px; }
+.ava-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 14px; }
+.ava-note { margin: 0 0 10px; font-size: 14px; }
+.ava-levels { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.ava-level { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+.ava-level small, .ava-prob small { display: block; font-size: 12px; color: var(--muted); }
+.ava-lvl { width: 52px; height: 44px; object-fit: contain; }
+.ava-probs { display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 8px; margin-top: 12px; }
+.ava-prob { min-width: 0; text-align: center; overflow-wrap: anywhere; }
+.ava-prob-img { width: 48px; height: 48px; border-radius: 6px; background: #fff; }
+.ava-probs.full { display: block; }
+.full .ava-prob { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 0; text-align: left; border-top: 1px solid var(--line); font-size: 15px; }
+.full .ava-prob > span { flex: 1; min-width: 0; }
+.full .ava-prob p { flex-basis: 100%; margin: 0; font-size: 14px; white-space: pre-line; }
+.ava-rose { width: 48px; height: 48px; flex: none; }
+.ava-rose path { fill: var(--surface); stroke: var(--ghost); stroke-width: .8; }
+.ava-rose path.on { fill: var(--text); }
+.ava-texts { border-top: 1px solid var(--line); padding-top: 10px; font-size: 14px; overflow-wrap: anywhere; }
+.ava-texts h4 { margin: 12px 0 2px; font-size: 13px; color: var(--muted); }
+.ava-texts p { margin: 0; white-space: pre-line; }
+.ava-texts .ava-src { margin-top: 12px; font-size: 12px; }
+.ava-toggle { margin: 6px 0 0; }
+.ava-manual { margin-top: 10px; }
+.own-head { margin: 18px 0 10px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 14px; font-weight: 600; }
