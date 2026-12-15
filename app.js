@@ -188,9 +188,10 @@ function routeIndex(route, sport) {
 const styleList = r => String(r?.style || '').split(',').map(s => s.trim()).filter(Boolean);
 const hasStyle = (r, filter) => !filter.length || styleList(r).some(s => filter.includes(s));
 
-// Toprope zählt nicht für „schwerste“ Werte und ist im Diagramm nur sichtbar, wenn der Filter „Toprope“ gewählt ist
-const EXCLUDE_STYLE = 'Toprope';
-const notToprope = r => !styleList(r).includes(EXCLUDE_STYLE);
+// Toprope und Vorstieg (kann Sturz/Pause enthalten) zählen nicht für „schwerste“ Werte und sind im Diagramm
+// nur sichtbar, wenn genau diese Begehungsart als Filter gewählt ist
+const EXCLUDE_STYLES = ['Toprope', 'Vorstieg'];
+const notToprope = r => !styleList(r).some(s => EXCLUDE_STYLES.includes(s));
 
 function matchingRoutes(entry, sport, tagsFilter = [], stylesFilter = [], excludeToprope = false) {
   const routes = entry.routes || [];
@@ -984,18 +985,18 @@ function viewSport(sportId) {
           ${allStyles.map(st => `<button class="chip ${ui.filterStyles.includes(st) ? 'on' : ''}" data-act="filterStyle" data-v="${esc(st)}">${esc(st)}</button>`).join('')}
         </div>` : ''}
 
-      <div class="range-slider">
-        <div class="filter-label">Zeitraum: <b id="rangeLbl">${rangeLabel()}</b></div>
-        <input type="range" min="0" max="${RANGE_STEPS.length - 1}" step="1" value="${Math.max(0, RANGE_STEPS.indexOf(ui.range))}" data-bind="rangeSlide" data-sp="${esc(sp.id)}" aria-label="Zeitraum">
-        <div class="range-ends"><span>Gesamt</span><span>1 Monat</span></div>
-      </div>
-
       ${sp.kind === 'routes' ? `
         <div class="seg-switch chart-switch" role="group" aria-label="Diagramm">
           <button class="${ui.chartMode !== 'count' ? 'on' : ''}" data-act="chartMode" data-m="max">Schwerste Route</button>
           <button class="${ui.chartMode === 'count' ? 'on' : ''}" data-act="chartMode" data-m="count">Routen gesamt</button>
         </div>` : ''}
       <div class="chart" id="chart1"></div>
+
+      <div class="range-slider">
+        <div class="filter-label">Zeitraum: <b id="rangeLbl">${rangeLabel()}</b></div>
+        <input type="range" min="0" max="${RANGE_STEPS.length - 1}" step="1" value="${Math.max(0, RANGE_STEPS.indexOf(ui.range))}" data-bind="rangeSlide" data-sp="${esc(sp.id)}" aria-label="Zeitraum">
+        <div class="range-ends"><span>Gesamt</span><span>1 Monat</span></div>
+      </div>
     </section>` : ''}
 
     <section>
@@ -1709,8 +1710,34 @@ function viewSync() {
 }
 
 const HELP_TOP = 'Oben rechts: <b>!</b> öffnet dieses Helpcenter, die <b>Sprechblase</b> das Feedback, der runde Knopf zeigt, ob alles gesichert ist (grüner ✓ / rotes ✕). Antippen öffnet Sichern und Laden. Ganz unten steht die Version.';
+// Begriffe: Begehungsarten und Disziplinen, jeweils nur die, die diese Sportart verwendet
+const TERMS = {
+  Onsight: 'Im ersten Versuch im Vorstieg ohne Sturz und ohne Pause, ohne vorher Infos zur Route zu haben.',
+  Flash: 'Im ersten Versuch ohne Sturz und ohne Pause, aber mit Vorinformationen (z. B. zugeschaut oder erklärt bekommen).',
+  Rotpunkt: 'Im Vorstieg ohne Sturz und ohne Pause im Seil, nach vorherigen Versuchen.',
+  Vorstieg: 'Im Vorstieg geklettert, aber mit Sturz oder Pause im Seil. Zählt deshalb nicht für „schwerste Route“.',
+  Toprope: 'Seil oben bereits umgelenkt. Zählt nicht für „schwerste Route“.',
+  Nachstieg: 'Als Zweiter am Seil, das der Vorsteiger von oben sichert.',
+  Projekt: 'Noch nicht sauber durchgestiegen.',
+  Sportklettern: 'Mit Bohrhaken abgesicherte Routen, meist eine Seillänge.',
+  Alpin: 'Mehrere Seillängen im Gebirge, mit Zu- und Abstieg.',
+  Trad: 'Sicherungen (Klemmkeile, Friends) legst du selbst.',
+  Indoor: 'In der Kletter- oder Boulderhalle.',
+  Outdoor: 'Draußen am Fels.',
+  Fels: 'Am natürlichen Fels.',
+  Board: 'Trainingswand mit festem Griffbild (z. B. Kilter- oder Moonboard).',
+};
+function termsHTML(sp) {
+  if (!sp) return '';
+  const part = (title, keys) => {
+    const known = keys.filter(k => TERMS[k]);
+    return known.length ? `<p><b>${title}</b></p><ul>${known.map(k => `<li><b>${esc(k)}</b>: ${TERMS[k]}</li>`).join('')}</ul>` : '';
+  };
+  return part('Begehungsarten', sp.styles || []) + part(sp.kind === 'routes' ? 'Disziplinen' : 'Tags', sp.tags || []);
+}
+
 function helpContent() {
-  const { parts: p } = route();
+  const { parts: p, q } = route();
   const li = a => `<ul>${a.map(x => `<li>${x}</li>`).join('')}</ul>`;
   if (p[0] === 'sport' && p[1]) {
     const sp = sportById(p[1]);
@@ -1724,25 +1751,26 @@ function helpContent() {
         ...(sp?.kind === 'routes' ? ['Der Umschalter über dem Diagramm wechselt zwischen „Schwerste Route“ (schwerste Route je Tag) und „Routen gesamt“ (Anzahl gekletterter Routen über die Zeit).'] : []),
         'Antippen im Diagramm zeigt die Details dieses Tages; ein weiterer Tipp öffnet die Tour.',
       ...(sp?.styles?.includes('Rotpunkt') ? [
-        '<b>Schwerste Route</b> zählt alle Routen außer Toprope und außer Indoor-Touren.',
-        '<b>Schwerste je Disziplin</b> zählt alle Routen außer Toprope – auch für die Kachel „Indoor“.',
-        '<b>Schwerste je Begehungsart</b> zeigt für jede Begehungsart (auch Toprope) die schwerste Route, draußen und in der Halle.',
-        'Im Diagramm sind Toprope-Routen bei „Alle“ ausgeblendet; sie erscheinen, wenn du bei Begehungsart „Toprope“ wählst.',
+        '<b>Schwerste Route</b> zählt alle Routen außer Toprope und Vorstieg und außer Indoor-Touren.',
+        '<b>Schwerste je Disziplin</b> zählt alle Routen außer Toprope und Vorstieg – auch für die Kachel „Indoor“.',
+        '<b>Schwerste je Begehungsart</b> zeigt für jede Begehungsart (auch Toprope und Vorstieg) die schwerste Route, draußen und in der Halle.',
+        'Im Diagramm sind Toprope- und Vorstieg-Routen bei „Alle“ ausgeblendet; sie erscheinen, wenn du bei Begehungsart „Toprope“ bzw. „Vorstieg“ wählst.',
       ] : []),
       ] : []),
       'Links neben der Tourenliste ist eine Zeitleiste: den Griff anfassen und ziehen springt schnell durch die Touren, Monat und Datum erscheinen groß in der Mitte. Antippen der Leiste springt direkt an die Stelle.',
       'Nach links wischen über eine Tour → „Löschen“.',
-    ])];
+    ]) + termsHTML(sp)];
   }
   if (p[0] === 'entry') {
+    const esp = sportById(p[1] === 'new' ? q.get('sport') : entryById(p[1])?.sportId);
     return ['Du befindest dich auf der <b>Tour-Seite</b>.', li([
       'Alle Felder sind freiwillig – nichts muss ausgefüllt werden.',
       'Beim Klettern und Bouldern wählst du die Disziplin im Auswahlfeld – mehrere gleichzeitig sind möglich. Bei den Routen wählst du zuerst die Skala; sie gilt für alle Routen dieser Tour. Darunter tickst du beliebig viele Routen schnell untereinander.',
-      'Unter „Art“ wählst du pro Route eine Begehungsart.',
+      'Unter „Art“ wählst du pro Route eine Begehungsart. Bei „+ Route“ wird die Begehungsart der Route davor übernommen, der Grad bleibt leer.',
       'In einer gespeicherten Tour bearbeitest du eine ganze Box per Doppeltipp darauf. „✓ Fertig“ oder Tippen daneben speichert.',
       'Zurück geht es mit ‹ oben links. Bei ungespeicherten Werten kommt vorher ein kurzer Hinweis.',
       'Unter „Fotos & Videos“ kannst du Bilder oder Videos hinzufügen. Ein Foto antippen und „★ Als Hauptbild“ wählen setzt das Bild für die Listen.',
-    ])];
+    ]) + termsHTML(esp)];
   }
   if (p[0] === 'new-sport') {
     return ['Du befindest dich auf der Seite <b>Neue Sportart</b>.', li([
@@ -1863,7 +1891,9 @@ const ACTIONS = {
     if (!form) return;
     const sp = sportById(form.sportId);
     const sc = activeScale(sp);
-    form.routes.push({ grade: '', scale: form.scale || sc, name: '', style: '' });
+    // Grad bleibt leer, die Begehungsart der vorherigen Route wird übernommen
+    const prev = form.routes[form.routes.length - 1];
+    form.routes.push({ grade: '', scale: form.scale || sc, name: '', style: prev?.style || '' });
     render();
     const names = $$('#routeslist .r-name');
     if (names.length) names[names.length - 1].focus();
@@ -2243,6 +2273,8 @@ function reloadIfIdle() {
   location.reload();
 }
 
+const AUSRICHTUNG_FIELD = { key: 'ausrichtung', label: 'Ausrichtung', type: 'chips', options: ['N', 'NO', 'O', 'SO', 'S', 'SW', 'W', 'NW'] };
+
 // Gespeicherte Daten an neue App-Versionen anpassen (ohne „Nicht gesichert“ auszulösen)
 function migrate() {
   let sportsChanged = false, entriesChanged = false;
@@ -2253,6 +2285,19 @@ function migrate() {
     for (const f of sp.fields || []) {
       if (/^z\.\s?B\.|^optional$/i.test(f.placeholder || '')) { delete f.placeholder; sportsChanged = true; }
     }
+    // Skitour: Feld „Ausrichtung“ nach den Höhenmetern
+    if (sp.id === 'skitour' && !(sp.fields || []).some(f => f.key === 'ausrichtung')) {
+      const at = sp.fields.findIndex(f => f.key === 'hm') + 1 || sp.fields.length;
+      sp.fields.splice(at, 0, { ...AUSRICHTUNG_FIELD });
+      sportsChanged = true;
+    }
+  }
+  // Splitboard ist keine eigene Sportart mehr: Touren werden zu Skitouren (gleiche Felder)
+  const split = sportById('splitboard');
+  if (split && sportById('skitour')) {
+    for (const e of state.entries) if (e.sportId === 'splitboard') { e.sportId = 'skitour'; entriesChanged = true; }
+    state.sports = state.sports.filter(s => s.id !== 'splitboard');
+    sportsChanged = true;
   }
   for (const e of state.entries) {
     for (const r of e.routes || []) {
